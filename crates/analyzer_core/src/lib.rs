@@ -559,9 +559,7 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
             midi_to_hz(med_midi)
         };
 
-        let pitch_band = ((hz_to_midi(median_hz) - 62.0) / 14.0).clamp(-1.0, 1.0);
-
-        let (texture, clarity, brightness, attack, power, crispness, focus) = if !bucket.features.is_empty() {
+        let (pitch_band, texture, clarity, brightness, attack, power, crispness, focus) = if !bucket.features.is_empty() {
             let fn_cnt = bucket.features.len() as f64;
             let avg_hnr = bucket.features.iter().map(|f| f.hnr_approx).sum::<f64>() / fn_cnt;
             let avg_cent = bucket
@@ -600,6 +598,8 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
                 .collect();
             let mut period_vals: Vec<f64> =
                 bucket.features.iter().map(|f| f.periodicity).collect();
+            let mut body_vals: Vec<f64> =
+                bucket.features.iter().map(|f| f.body_ratio_db).collect();
             let med_rms = median(&mut rms_vals);
             let med_peak = median(&mut peak_vals);
             let med_hh = median(&mut hh_vals);
@@ -608,6 +608,11 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
             let med_h1h2 = median(&mut h1h2_vals);
             let med_sfm = median(&mut sfm_vals);
             let med_period = median(&mut period_vals);
+            let med_body = median(&mut body_vals);
+
+            // 0) 声の厚み (pitch_bandスロット): 収録音階(F0)ではなく、
+            //    低域胸鳴り帯(150-550Hz)と中高域フォルマント帯(700-2400Hz)の比から声質の重さ・軽さを算出する
+            let p_band = ((med_body + 2.0) / 12.5).clamp(-1.0, 1.0);
 
             // 1) 息 / 芯 (texture): H1-H2（基音過多＝息、第2倍音優位＝芯）+ スペクトル傾斜 + 周期性
             //    H1-H2: +10dB -> -1.0 (息/エアリー), -6dB -> +1.0 (芯/ソリッド)
@@ -658,9 +663,9 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
             let hnr_stab = ((avg_hnr - 0.18) / 0.62).clamp(0.0, 1.0);
             let foc = (period_stab * 0.60 + hnr_stab * 0.40).clamp(0.0, 1.0);
 
-            (tex, clr, bri, avg_attack.clamp(-1.0, 1.0), pwr, crp, foc)
+            (p_band, tex, clr, bri, avg_attack.clamp(-1.0, 1.0), pwr, crp, foc)
         } else {
-            (0.0, 0.0, 0.0, 0.0, 0.50, 0.50, 0.50)
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.50, 0.50, 0.50)
         };
 
         let bipolar = BipolarBars {

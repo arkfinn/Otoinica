@@ -427,7 +427,7 @@ export function renderCardSvg(opts: CardRenderOptions): string {
     right: string;
     title: string;
   }[] = [
-    { key: "pitchBand", left: "低音", right: "高音", title: "音域帯" },
+    { key: "pitchBand", left: "重厚・太め", right: "軽快・細め", title: "声の厚み" },
     { key: "texture", left: "エアリー / 息", right: "ソリッド / 芯", title: "息 / 芯" },
     { key: "clarity", left: "ハスキー / ざらつき", right: "クリア / 澄み", title: "クリア度" },
     { key: "brightness", left: "ダーク", right: "ブライト", title: "明暗" },

@@ -15,6 +15,9 @@ pub struct AudioFeatures {
     pub rms_mean: f64,
     pub rms_peak: f64,
     pub high_harmonic_ratio: f64,
+    /// 中高域フォルマント帯(700-2400Hz) / 低域胸鳴り帯(150-550Hz) のdB比。
+    /// 正に大きいほど軽快・細め（高い声質印象）、負に大きいほど重厚・太め（低い声質印象）。
+    pub body_ratio_db: f64,
 }
 
 /// WAVバイト列からモノラルf64サンプル（-1.0..=1.0）を抽出する。
@@ -319,6 +322,8 @@ pub fn extract_audio_features(
     let mut cent_den = 0.0_f64;
     let mut low_e = 0.0_f64;
     let mut high_e = 0.0_f64;
+    let mut chest_e = 0.0_f64;
+    let mut formant_e = 0.0_f64;
     let mut total_e = 0.0_f64;
     let mut high_harm_e = 0.0_f64;
     let mut sfm_log_sum = 0.0_f64;
@@ -343,6 +348,12 @@ pub fn extract_audio_features(
         }
         if (200.0..=1000.0).contains(&freq) {
             low_e += power;
+        }
+        if (150.0..=550.0).contains(&freq) {
+            chest_e += power;
+        }
+        if (700.0..=2400.0).contains(&freq) {
+            formant_e += power;
         }
         if (2000.0..=6000.0).contains(&freq) {
             high_e += power;
@@ -375,6 +386,11 @@ pub fn extract_audio_features(
         10.0 * (high_e / low_e).log10()
     } else {
         -12.0
+    };
+    let body_ratio_db = if chest_e > 1e-12 && formant_e > 1e-12 {
+        10.0 * (formant_e / chest_e).log10()
+    } else {
+        0.0
     };
     let high_harmonic_ratio = if total_e > 1e-12 {
         (high_harm_e / total_e).clamp(0.0, 1.0)
@@ -451,5 +467,6 @@ pub fn extract_audio_features(
         rms_mean,
         rms_peak,
         high_harmonic_ratio,
+        body_ratio_db,
     })
 }
