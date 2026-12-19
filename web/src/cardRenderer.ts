@@ -101,9 +101,9 @@ export function generateAutoMemo(
   classification: ClassificationResult,
 ): string {
   const traits: string[] = [];
-  if (bipolar.pitchBand >= 0.45) traits.push("高域に抜ける明るい声質");
-  else if (bipolar.pitchBand <= -0.3) traits.push("低域に芯のある落ち着いた声質");
-  else traits.push("中域中心で扱いやすいバランス");
+  if (bipolar.pitchBand >= 0.45) traits.push("軽やかで抜けの良い声質");
+  else if (bipolar.pitchBand <= -0.3) traits.push("深みと厚みのあるリッチな声質");
+  else traits.push("軽さと深みの扱いやすいバランス");
 
   if (bipolar.texture <= -0.25) traits.push("息成分多め（g/BRE調整と相性良）");
   else if (bipolar.texture >= 0.35) traits.push("しっかりした芯（力強いフレーズ向け）");
@@ -427,7 +427,7 @@ export function renderCardSvg(opts: CardRenderOptions): string {
     right: string;
     title: string;
   }[] = [
-    { key: "pitchBand", left: "重厚・太め", right: "軽快・細め", title: "声の厚み" },
+    { key: "pitchBand", left: "リッチ / 深み", right: "ライト / 軽やか", title: "声の響き" },
     { key: "texture", left: "エアリー / 息", right: "ソリッド / 芯", title: "息 / 芯" },
     { key: "clarity", left: "ハスキー / ざらつき", right: "クリア / 澄み", title: "クリア度" },
     { key: "brightness", left: "ダーク", right: "ブライト", title: "明暗" },
