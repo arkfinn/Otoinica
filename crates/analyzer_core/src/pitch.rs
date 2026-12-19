@@ -119,7 +119,7 @@ pub struct FrqData {
 }
 
 pub fn parse_frq(bytes: &[u8]) -> Result<FrqData, String> {
-    if bytes.len() < 36 {
+    if bytes.len() < 40 {
         return Err("frqヘッダ長が不足しています".to_string());
     }
     if &bytes[0..8] != b"FREQ0003" {
@@ -127,8 +127,14 @@ pub fn parse_frq(bytes: &[u8]) -> Result<FrqData, String> {
     }
     let samples_per_frq = i32::from_le_bytes(bytes[8..12].try_into().unwrap());
     let average_f0 = f64::from_le_bytes(bytes[12..20].try_into().unwrap());
-    let body = &bytes[36..];
-    let frame_count = body.len() / 16;
+    let header_frame_count = i32::from_le_bytes(bytes[36..40].try_into().unwrap()).max(0) as usize;
+    let body = &bytes[40..];
+    let available_frames = body.len() / 16;
+    let frame_count = if header_frame_count > 0 {
+        available_frames.min(header_frame_count)
+    } else {
+        available_frames
+    };
     let mut frames = Vec::with_capacity(frame_count);
     for i in 0..frame_count {
         let off = i * 16;

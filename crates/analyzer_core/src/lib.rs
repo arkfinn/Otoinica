@@ -830,11 +830,12 @@ mod tests {
     }
 
     fn make_frq_bytes(f0_amp_pairs: &[(f64, f64)]) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(36 + f0_amp_pairs.len() * 16);
+        let mut buf = Vec::with_capacity(40 + f0_amp_pairs.len() * 16);
         buf.extend_from_slice(b"FREQ0003");
         buf.extend_from_slice(&256i32.to_le_bytes());
         buf.extend_from_slice(&440.0f64.to_le_bytes());
         buf.extend_from_slice(&[0u8; 16]);
+        buf.extend_from_slice(&(f0_amp_pairs.len() as i32).to_le_bytes());
         for &(f0, amp) in f0_amp_pairs {
             buf.extend_from_slice(&f0.to_le_bytes());
             buf.extend_from_slice(&amp.to_le_bytes());
