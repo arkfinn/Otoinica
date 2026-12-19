@@ -572,7 +572,7 @@ export function renderCardSvg(opts: CardRenderOptions): string {
   <!-- 左カラム: 5軸レーダー（1位: メイン）+ 縦長/高解像度サムネイルがある場合ポートレート枠 -->
   <g>
     <rect x="64" y="160" width="4" height="18" rx="2" fill="${palette.primaryColor}" />
-    <text x="76" y="176" fill="${palette.inkColor}" font-size="18" font-weight="700">キャラクター特性（5軸）</text>
+    <text x="76" y="176" fill="${palette.inkColor}" font-size="18" font-weight="700">キャラクター特性</text>
     ${gridSvgs}
     ${axisSvgs}
     ${overlayPolys.join("")}
@@ -584,7 +584,7 @@ export function renderCardSvg(opts: CardRenderOptions): string {
   <!-- 右カラム: バイポーラバー 4本（1位: メイン）+ 音域レンジ（2位: サブ） -->
   <g>
     <rect x="${barX}" y="160" width="4" height="18" rx="2" fill="${palette.primaryColor}" />
-    <text x="${barX + 12}" y="176" fill="${palette.inkColor}" font-size="18" font-weight="700">声質プロファイル（5軸バイポーラ）</text>
+    <text x="${barX + 12}" y="176" fill="${palette.inkColor}" font-size="18" font-weight="700">声質プロファイル</text>
     ${bipolarSvgs}
 
     <rect x="${barX}" y="${rngY - 28}" width="4" height="16" rx="2" fill="${palette.secondaryAccentColor}" />
