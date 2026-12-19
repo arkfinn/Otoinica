@@ -37,7 +37,7 @@ wasm-pack build crates/analyzer_wasm --target web --release --out-dir ../../web/
 
 # 3. Web フロントエンドのビルド（通常配信用 / 単一HTMLスタンドアロン版）
 npm --prefix web install
-npm --prefix web run build
+npm --prefix web run build              # -> web/dist/ および docs/ (GitHub Pages 用)
 npm --prefix web run build:standalone   # -> Otoinica.html (file:// ダブルクリックで起動)
 
 # 4. ローカル起動（開発サーバー）

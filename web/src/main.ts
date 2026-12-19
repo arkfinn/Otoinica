@@ -259,7 +259,7 @@ app.innerHTML = `
             </label>
             <label class="btn secondary file-btn">
               ZIP を選択
-              <input id="zipInput" type="file" accept=".zip,application/zip" hidden />
+              <input id="zipInput" type="file" accept=".zip,.uar,application/zip" hidden />
             </label>
           </div>
           <p class="hint">
@@ -711,24 +711,37 @@ function startAnalysis(files: File[], sourceLabel: string) {
   });
 }
 
-function handleFolderFiles(fileList: FileList | null) {
+async function handleFolderFiles(fileList: FileList | null) {
   if (!fileList || fileList.length === 0) return;
-  startAnalysis(Array.from(fileList), "フォルダ読込");
+  const files = Array.from(fileList);
+  const hasVoiceAssets = files.some((f) => {
+    const lower = f.name.toLowerCase();
+    return lower.endsWith(".wav") || lower === "oto.ini";
+  });
+  if (!hasVoiceAssets) {
+    const uarFiles = files.filter((f) => /\.uar$/i.test(f.name));
+    if (uarFiles.length >= 1) {
+      await handleZipFile(uarFiles[0]);
+      return;
+    }
+  }
+  startAnalysis(files, "フォルダ読込");
 }
 
 async function handleZipFile(file: File | undefined) {
   if (!file) return;
+  const kind = /\.uar$/i.test(file.name) ? "UAR" : "ZIP";
   state.busy = true;
-  setStatus(`ZIP を展開中: ${file.name}…`, "busy");
+  setStatus(`${kind} を展開中: ${file.name}…`, "busy");
   try {
     const files = await extractVoicePackZip(file, (cur, total) => {
-      setStatus(`ZIP を展開中 (${cur} / ${total})…`, "busy");
+      setStatus(`${kind} を展開中 (${cur} / ${total})…`, "busy");
     });
-    startAnalysis(files, `ZIP読込 (${file.name})`);
+    startAnalysis(files, `${kind}読込 (${file.name})`);
   } catch (err) {
     state.busy = false;
     setStatus(
-      `ZIP 読み込みエラー: ${err instanceof Error ? err.message : String(err)}`,
+      `${kind} 読み込みエラー: ${err instanceof Error ? err.message : String(err)}`,
       "error",
     );
   }
@@ -775,7 +788,7 @@ worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
 };
 
 folderInput.addEventListener("change", () => {
-  handleFolderFiles(folderInput.files);
+  void handleFolderFiles(folderInput.files);
   folderInput.value = "";
 });
 
@@ -799,7 +812,7 @@ dropZone.addEventListener("drop", (e) => {
   dropZone.classList.remove("drag-over");
   const dropped = e.dataTransfer?.files;
   if (!dropped || dropped.length === 0) return;
-  if (dropped.length === 1 && /\.zip$/i.test(dropped[0].name)) {
+  if (dropped.length === 1 && /\.(zip|uar)$/i.test(dropped[0].name)) {
     void handleZipFile(dropped[0]);
     return;
   }

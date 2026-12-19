@@ -437,8 +437,8 @@ export function renderCardSvg(opts: CardRenderOptions): string {
   const barX = isPortrait ? 668 : 630;
   const barW = isPortrait ? 472 : 490;
   const barCenter = barX + barW / 2;
-  const barStartY = 214;
-  const barGap = 58;
+  const barStartY = 212;
+  const barGap = 62;
 
   const bipolarSvgs = bipolarSpecs
     .map((spec, idx) => {
@@ -469,22 +469,22 @@ export function renderCardSvg(opts: CardRenderOptions): string {
 
       return `
         <g>
-          <text x="${barX}" y="${y - 12}" fill="${palette.inkColor}" font-size="16" font-weight="700">${spec.title}</text>
-          <text x="${barX + barW}" y="${y - 12}" text-anchor="end" fill="${palette.accentColor}" font-size="14.5" font-weight="700">${formattedVal}</text>
+          <text x="${barX}" y="${y - 10}" fill="${palette.inkColor}" font-size="16" font-weight="700">${spec.title}</text>
+          <text x="${barX + barW}" y="${y - 10}" text-anchor="end" fill="${palette.accentColor}" font-size="14.5" font-weight="700">${formattedVal}</text>
           <rect x="${barX}" y="${y}" width="${barW}" height="12" rx="6" fill="${palette.bgColor}" stroke="${palette.borderColor}" stroke-width="1" />
           <rect x="${fillStart.toFixed(1)}" y="${y + 1}" width="${Math.max(0, fillWidth).toFixed(1)}" height="10" rx="5" fill="${palette.accentColor}" fill-opacity="0.86" />
           <line x1="${barCenter}" y1="${y - 4}" x2="${barCenter}" y2="${y + 16}" stroke="${palette.mutedInkColor}" stroke-width="1.5" stroke-opacity="0.7" />
           ${emoDots}
           <circle cx="${valX.toFixed(1)}" cy="${y + 6}" r="7.5" fill="${palette.accentColor}" stroke="${palette.surfaceColor}" stroke-width="2.2" />
-          <text x="${barX}" y="${y + 30}" fill="${palette.mutedInkColor}" font-size="13.5">${spec.left}</text>
-          <text x="${barX + barW}" y="${y + 30}" text-anchor="end" fill="${palette.mutedInkColor}" font-size="13.5">${spec.right}</text>
+          <text x="${barX}" y="${y + 27}" fill="${palette.mutedInkColor}" font-size="13">${spec.left}</text>
+          <text x="${barX + barW}" y="${y + 27}" text-anchor="end" fill="${palette.mutedInkColor}" font-size="13">${spec.right}</text>
         </g>
       `;
     })
     .join("");
 
   // 音域レンジバー (C3=48 .. C6=84)
-  const rngY = 526;
+  const rngY = 532;
   const rngMinMidi = 48;
   const rngMaxMidi = 84;
   const toRngX = (m: number) =>

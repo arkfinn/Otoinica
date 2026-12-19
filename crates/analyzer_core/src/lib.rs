@@ -355,6 +355,13 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
         anomalies.extend(check_missing_wavs(&oto_entries, &existing_wav_keys));
     }
 
+    // oto.ini が存在する音源パックでは、oto.ini に登録されたWAVのみを解析対象として
+    // カラオケ・インスト・サンプルソング等の同梱資料WAVによる音域・声質の汚染を防ぐ
+    let referenced_wav_keys: HashSet<String> = oto_entries
+        .iter()
+        .map(|e| e.resolved_wav_key.clone())
+        .collect();
+
     // 表情ごとに情報を集約
     struct EmotionBucket {
         entry_count: usize,
@@ -410,6 +417,9 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
         let norm_path = normalize_rel_path(&file.path);
         let lower = norm_path.to_lowercase();
         if !lower.ends_with(".wav") {
+            continue;
+        }
+        if !referenced_wav_keys.is_empty() && !referenced_wav_keys.contains(&lower) {
             continue;
         }
         let header = match parse_wav_header(&file.bytes) {
@@ -610,9 +620,9 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
             let med_period = median(&mut period_vals);
             let med_body = median(&mut body_vals);
 
-            // 0) 声の厚み (pitch_bandスロット): 収録音階(F0)ではなく、
-            //    低域胸鳴り帯(150-550Hz)と中高域フォルマント帯(700-2400Hz)の比から声質の重さ・軽さを算出する
-            let p_band = ((med_body + 2.0) / 12.5).clamp(-1.0, 1.0);
+            // 0) 声の厚み (pitch_bandスロット): 収録音階(F0)の帯域跨ぎを避け、
+            //    低次倍音(H2-H3)に対する中高域倍音(H4-H8)のF0相対比から声質の重さ・軽さを算出する
+            let p_band = ((med_body + 12.0) / 12.0).clamp(-1.0, 1.0);
 
             // 1) 息 / 芯 (texture): H1-H2（基音過多＝息、第2倍音優位＝芯）+ スペクトル傾斜 + 周期性
             //    H1-H2: +10dB -> -1.0 (息/エアリー), -6dB -> +1.0 (芯/ソリッド)
@@ -627,16 +637,14 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
             let sfm_clr = (1.0 - (med_sfm / 0.064).clamp(0.0, 1.0) * 2.0).clamp(-1.0, 1.0);
             let clr = (hnr_clr * 0.55 + sfm_clr * 0.45).clamp(-1.0, 1.0);
 
-            // 3) 明暗 (brightness): 歌唱の500-4500Hz重心中央1300Hzを0基準に、
-            //    明るいフォルマントの抜けが素直に反映されるavgベースかつ上限まで伸びる幅に調整
-            let cent_norm = ((avg_cent - 1300.0) / 390.0).clamp(-1.0, 1.0);
-            let tilt_norm = ((avg_tilt + 12.5) / 6.2).clamp(-1.0, 1.0);
+            // 3) 明暗 (brightness): 振幅(m)重みの500-4500Hz重心(中央1600Hz)と広め幅のtiltで
+            //    素直な声質は中央付近、低重心(男声等)はダーク側、エッジ強めはブライト側に自然分布させる
+            let cent_norm = ((avg_cent - 1600.0) / 400.0).clamp(-1.0, 1.0);
+            let tilt_norm = ((avg_tilt + 15.0) / 14.0).clamp(-1.0, 1.0);
             let bri = (cent_norm * 0.72 + tilt_norm * 0.28).clamp(-1.0, 1.0);
 
-            // レーダーの「キレ」計算は既存のバランスを保つため旧スケールの明暗を参照する
-            let bri_for_radar = (((avg_cent - 1300.0) / 600.0).clamp(-1.0, 1.0) * 0.72
-                + ((avg_tilt + 12.5) / 9.5).clamp(-1.0, 1.0) * 0.28)
-                .clamp(-1.0, 1.0);
+            // レーダーの「キレ」計算も振幅重み重心ベースの明暗スケールに揃える
+            let bri_for_radar = bri;
 
             // レーダー新基準: 絶対音量(dB)・音階数・表情数・.frq異常ペナルティに依存しない声質5軸
             // - ハリ (power): 芯(H1-H2) + 高域倍音密度 + 高域傾斜 + 相対ダイナミクス(peak/rms)
@@ -1017,5 +1025,51 @@ mod tests {
         assert!(names.contains(&"SampleMain"));
         assert!(names.contains(&"SampleCool"));
         assert!(names.contains(&"SampleWeak"));
+    }
+
+    #[test]
+    fn test_unreferenced_sample_song_wav_excluded_when_oto_exists() {
+        let oto = "a_B3.wav=あB3,10,50,-100,20,5\na_B4.wav=あB4,10,50,-100,20,5\n";
+        let input = AnalysisInput {
+            files: vec![
+                FileEntryInput {
+                    path: "DemoSinger/bank/oto.ini".to_string(),
+                    bytes: oto.as_bytes().to_vec(),
+                    header_only: false,
+                },
+                FileEntryInput {
+                    path: "DemoSinger/bank/a_B3.wav".to_string(),
+                    bytes: make_wav_bytes(44100, 16, 1, 246.94, 4096),
+                    header_only: false,
+                },
+                FileEntryInput {
+                    path: "DemoSinger/bank/a_B4.wav".to_string(),
+                    bytes: make_wav_bytes(44100, 16, 1, 493.88, 4096),
+                    header_only: false,
+                },
+                // oto.ini 未登録の同梱カラオケ音源（ステレオ・E2低音）
+                FileEntryInput {
+                    path: "DemoSinger/資料/カラオケ（Off Vocal）/karaoke.wav".to_string(),
+                    bytes: make_wav_bytes(44100, 16, 2, 82.41, 8192),
+                    header_only: false,
+                },
+            ],
+            selected_emotion: None,
+            wav_sample_limit_per_emotion: 3,
+        };
+        let out = analyze_voice_pack(&input);
+        assert_eq!(out.emotions.len(), 1);
+        assert_eq!(out.emotions[0].name, "bank");
+        assert!(
+            out.emotions[0].min_midi >= 58.0,
+            "unexpected low min_midi: {}",
+            out.emotions[0].min_midi
+        );
+        assert!(
+            !out.anomalies
+                .iter()
+                .any(|a| a.code == AnomalyCode::WavMismatch),
+            "unreferenced stereo WAV should not trigger WavMismatch"
+        );
     }
 }

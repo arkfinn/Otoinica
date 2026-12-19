@@ -15,8 +15,9 @@ pub struct AudioFeatures {
     pub rms_mean: f64,
     pub rms_peak: f64,
     pub high_harmonic_ratio: f64,
-    /// 中高域フォルマント帯(700-2400Hz) / 低域胸鳴り帯(150-550Hz) のdB比。
-    /// 正に大きいほど軽快・細め（高い声質印象）、負に大きいほど重厚・太め（低い声質印象）。
+    /// 低次倍音(H2-H3)に対する中高域倍音(H4-H8)のdB比（F0相対）。
+    /// F0が取得できない場合は中高域フォルマント帯(700-2400Hz) / 低域胸鳴り帯(150-550Hz)のdB比へフォールバックする。
+    /// 正に大きいほど軽快・抜け寄り（ライト）、負に大きいほど低次倍音が厚く丸みのある声質（リッチ）。
     pub body_ratio_db: f64,
 }
 
@@ -343,8 +344,9 @@ pub fn extract_audio_features(
             sfm_cnt += 1;
         }
         if (500.0..=4500.0).contains(&freq) {
-            cent_num += freq * power;
-            cent_den += power;
+            // 振幅(m)重みにして、F1付近の強いピーク(m^2)に重心が引っ張られすぎないようにする
+            cent_num += freq * m;
+            cent_den += m;
         }
         if (200.0..=1000.0).contains(&freq) {
             low_e += power;
@@ -387,7 +389,7 @@ pub fn extract_audio_features(
     } else {
         -12.0
     };
-    let body_ratio_db = if chest_e > 1e-12 && formant_e > 1e-12 {
+    let body_ratio_fallback_db = if chest_e > 1e-12 && formant_e > 1e-12 {
         10.0 * (formant_e / chest_e).log10()
     } else {
         0.0
@@ -427,6 +429,30 @@ pub fn extract_audio_features(
         (20.0 * (h1 / h2).log10()).clamp(-20.0, 24.0)
     } else {
         6.0
+    };
+
+    // 声の厚み (body_ratio_db): 収録音階(F0)による帯域跨ぎを避けるため、
+    // F0が取れる場合は H4-H8（中高域倍音） / H2-H3（低次倍音）の相対dB比を使う。
+    // H1（息成分）を除外して texture 軸との干渉も抑える。
+    let body_ratio_db = if estimated_f0 > 55.0 && estimated_f0 * 4.0 < sample_rate * 0.45 {
+        let h2 = local_peak_mag(estimated_f0 * 2.0);
+        let h3 = local_peak_mag(estimated_f0 * 3.0);
+        let low_harm_e = h2 * h2 + h3 * h3;
+        let mut upper_harm_e = 0.0_f64;
+        for h in 4..=8 {
+            let f = estimated_f0 * h as f64;
+            if f < sample_rate * 0.45 {
+                let m = local_peak_mag(f);
+                upper_harm_e += m * m;
+            }
+        }
+        if low_harm_e > 1e-18 && upper_harm_e > 1e-18 {
+            (10.0 * (upper_harm_e / low_harm_e).log10()).clamp(-30.0, 20.0)
+        } else {
+            body_ratio_fallback_db - 10.0
+        }
+    } else {
+        body_ratio_fallback_db - 10.0
     };
 
     // HNR近似: 推定F0整数倍の局所ピークビン（単一最大ビン中心）のみを調波エネルギーとして集計し、
