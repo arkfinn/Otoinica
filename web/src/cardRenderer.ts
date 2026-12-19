@@ -33,11 +33,11 @@ export interface CardRenderOptions {
 }
 
 const GROUP_LABELS: Record<string, string> = {
-  L: "高音ライト",
-  G: "中高ブライト",
-  F: "中音ディープ",
+  L: "ライト",
+  G: "ブライト",
+  F: "ディープ",
   B: "バランス",
-  M: "低音マチュア",
+  M: "リッチ",
 };
 
 const STYLE_LABELS: Record<string, string> = {
