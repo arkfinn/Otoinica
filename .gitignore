@@ -1,0 +1,19 @@
+# Rust
+/target/
+
+# Web dependencies & build outputs
+/web/node_modules/
+/web/dist/
+/web/.standalone-tmp/
+/web/pkg/
+
+# Standalone generated HTML
+/Otoinica.html
+
+# Local benchmark scripts (contain local voicebank paths/names)
+/crates/analyzer_core/examples/bench_banks.rs
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db

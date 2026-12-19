@@ -1,0 +1,384 @@
+import type { CardTheme, ExtractedPalette, GroupCode } from "./types";
+
+interface RGB {
+  r: number;
+  g: number;
+  b: number;
+}
+
+interface HSL {
+  h: number; // 0..360
+  s: number; // 0..1
+  l: number; // 0..1
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, v));
+}
+
+function rgbToHex({ r, g, b }: RGB): string {
+  const toHex = (n: number) =>
+    clamp(Math.round(n), 0, 255).toString(16).padStart(2, "0");
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+function hexToRgb(hex: string): RGB {
+  const clean = hex.replace("#", "");
+  const num = parseInt(clean, 16);
+  return {
+    r: (num >> 16) & 255,
+    g: (num >> 8) & 255,
+    b: num & 255,
+  };
+}
+
+function rgbToHsl({ r, g, b }: RGB): HSL {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const l = (max + min) / 2;
+  let h = 0;
+  let s = 0;
+
+  if (max !== min) {
+    const d = max - min;
+    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    switch (max) {
+      case rn:
+        h = (gn - bn) / d + (gn < bn ? 6 : 0);
+        break;
+      case gn:
+        h = (bn - rn) / d + 2;
+        break;
+      default:
+        h = (rn - gn) / d + 4;
+        break;
+    }
+    h *= 60;
+  }
+  return { h, s, l };
+}
+
+function hslToRgb({ h, s, l }: HSL): RGB {
+  const hn = ((h % 360) + 360) % 360 / 360;
+  if (s === 0) {
+    const v = l * 255;
+    return { r: v, g: v, b: v };
+  }
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  const hue2rgb = (t: number) => {
+    let tt = t;
+    if (tt < 0) tt += 1;
+    if (tt > 1) tt -= 1;
+    if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+    if (tt < 1 / 2) return q;
+    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+    return p;
+  };
+  return {
+    r: hue2rgb(hn + 1 / 3) * 255,
+    g: hue2rgb(hn) * 255,
+    b: hue2rgb(hn - 1 / 3) * 255,
+  };
+}
+
+function relativeLuminance({ r, g, b }: RGB): number {
+  const toLinear = (c: number) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+export function contrastRatio(hexA: string, hexB: string): number {
+  const l1 = relativeLuminance(hexToRgb(hexA));
+  const l2 = relativeLuminance(hexToRgb(hexB));
+  const bright = Math.max(l1, l2);
+  const dark = Math.min(l1, l2);
+  return (bright + 0.05) / (dark + 0.05);
+}
+
+function ensureInkContrast(bgHex: string, preferredDark: boolean): string {
+  const candidates = preferredDark
+    ? ["#111827", "#0b0f19", "#000000"]
+    : ["#f8fafc", "#f1f5f9", "#ffffff"];
+  for (const cand of candidates) {
+    if (contrastRatio(bgHex, cand) >= 4.5) {
+      return cand;
+    }
+  }
+  return preferredDark ? "#000000" : "#ffffff";
+}
+
+const DEFAULT_PRIMARY_BY_GROUP: Record<GroupCode, string> = {
+  L: "#5b8def",
+  G: "#3db4a4",
+  F: "#7b6fe0",
+  B: "#e28a58",
+  M: "#5d6f89",
+};
+
+export interface ExtractedImageColors {
+  primary: string;
+  secondary: string;
+  tertiary: string;
+}
+
+function hueDistance(a: number, b: number): number {
+  const diff = Math.abs(a - b) % 360;
+  return diff > 180 ? 360 - diff : diff;
+}
+
+function deriveHarmoniousColors(primaryHex: string): ExtractedImageColors {
+  const base = rgbToHsl(hexToRgb(primaryHex));
+  const secondary = rgbToHex(
+    hslToRgb({
+      h: (base.h + 36) % 360,
+      s: clamp(base.s * 0.85, 0.35, 0.78),
+      l: clamp(base.l + 0.08, 0.35, 0.68),
+    }),
+  );
+  const tertiary = rgbToHex(
+    hslToRgb({
+      h: (base.h + 195) % 360,
+      s: clamp(base.s * 0.9, 0.45, 0.85),
+      l: clamp(base.l, 0.42, 0.62),
+    }),
+  );
+  return { primary: primaryHex, secondary, tertiary };
+}
+
+function ensureReadableAccent(
+  hex: string,
+  surfaceHex: string,
+  theme: CardTheme,
+  minRatio = 3.6,
+): string {
+  const hsl = rgbToHsl(hexToRgb(hex));
+  let s = clamp(hsl.s, 0.38, 0.85);
+  let l = theme === "dark" ? clamp(hsl.l, 0.56, 0.78) : clamp(hsl.l, 0.28, 0.52);
+  let candidate = rgbToHex(hslToRgb({ h: hsl.h, s, l }));
+
+  for (let i = 0; i < 12; i++) {
+    if (contrastRatio(surfaceHex, candidate) >= minRatio) {
+      return candidate;
+    }
+    l = theme === "dark" ? clamp(l + 0.04, 0.1, 0.92) : clamp(l - 0.04, 0.12, 0.9);
+    s = clamp(s + 0.02, 0.38, 0.9);
+    candidate = rgbToHex(hslToRgb({ h: hsl.h, s, l }));
+  }
+  return candidate;
+}
+
+export function buildPaletteFromColors(
+  colors: ExtractedImageColors,
+  theme: CardTheme,
+): ExtractedPalette {
+  const primaryHex = colors.primary;
+  const baseHsl = rgbToHsl(hexToRgb(primaryHex));
+
+  if (theme === "dark") {
+    const bgColor = rgbToHex(
+      hslToRgb({ h: baseHsl.h, s: clamp(baseHsl.s * 0.28, 0.1, 0.26), l: 0.12 }),
+    );
+    const surfaceColor = rgbToHex(
+      hslToRgb({ h: baseHsl.h, s: clamp(baseHsl.s * 0.25, 0.08, 0.22), l: 0.17 }),
+    );
+    const borderColor = rgbToHex(
+      hslToRgb({ h: baseHsl.h, s: clamp(baseHsl.s * 0.22, 0.08, 0.2), l: 0.27 }),
+    );
+    const accentColor = ensureReadableAccent(primaryHex, surfaceColor, theme, 3.8);
+    const secondaryAccentColor = ensureReadableAccent(colors.secondary, surfaceColor, theme, 3.2);
+    const inkColor = ensureInkContrast(bgColor, false);
+    const mutedInkColor = rgbToHex(
+      hslToRgb({ h: baseHsl.h, s: 0.14, l: 0.72 }),
+    );
+    return {
+      primaryColor: primaryHex,
+      secondaryColor: colors.secondary,
+      tertiaryColor: colors.tertiary,
+      accentColor,
+      secondaryAccentColor,
+      bgColor,
+      inkColor,
+      mutedInkColor,
+      surfaceColor,
+      borderColor,
+    };
+  }
+
+  const bgColor = rgbToHex(
+    hslToRgb({ h: baseHsl.h, s: clamp(baseHsl.s * 0.35, 0.08, 0.28), l: 0.96 }),
+  );
+  const surfaceColor = rgbToHex(
+    hslToRgb({ h: baseHsl.h, s: clamp(baseHsl.s * 0.2, 0.04, 0.16), l: 0.99 }),
+  );
+  const borderColor = rgbToHex(
+    hslToRgb({ h: baseHsl.h, s: clamp(baseHsl.s * 0.24, 0.08, 0.2), l: 0.85 }),
+  );
+  const accentColor = ensureReadableAccent(primaryHex, surfaceColor, theme, 3.8);
+  const secondaryAccentColor = ensureReadableAccent(colors.secondary, surfaceColor, theme, 3.2);
+  const inkColor = ensureInkContrast(bgColor, true);
+  const mutedInkColor = rgbToHex(
+    hslToRgb({ h: baseHsl.h, s: 0.15, l: 0.38 }),
+  );
+  return {
+    primaryColor: primaryHex,
+    secondaryColor: colors.secondary,
+    tertiaryColor: colors.tertiary,
+    accentColor,
+    secondaryAccentColor,
+    bgColor,
+    inkColor,
+    mutedInkColor,
+    surfaceColor,
+    borderColor,
+  };
+}
+
+export function buildPaletteFromPrimary(
+  primaryHex: string,
+  theme: CardTheme,
+): ExtractedPalette {
+  return buildPaletteFromColors(deriveHarmoniousColors(primaryHex), theme);
+}
+
+export function getDefaultPalette(
+  group: GroupCode,
+  theme: CardTheme,
+): ExtractedPalette {
+  const primary = DEFAULT_PRIMARY_BY_GROUP[group] ?? "#5b8def";
+  return buildPaletteFromPrimary(primary, theme);
+}
+
+/**
+ * 立ち絵/アイコン画像を64x64へ縮小し、色相ヒストグラム（24ビン＝15°刻み）から
+ * 「メインカラー・サブカラー・差し色」の3色を非重複で抽出する。
+ * 極端な白・黒・低彩度グレーおよびアニメ顔アップで支配的になりやすい肌色帯を抑制する。
+ */
+export function extractColorsFromImage(
+  img: HTMLImageElement,
+): ExtractedImageColors {
+  const fallback = deriveHarmoniousColors("#5b8def");
+  const size = 64;
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    return fallback;
+  }
+  ctx.clearRect(0, 0, size, size);
+  ctx.drawImage(img, 0, 0, size, size);
+  const { data } = ctx.getImageData(0, 0, size, size);
+
+  const BINS = 24; // 15°刻み
+  const bins = Array.from({ length: BINS }, (_, idx) => ({
+    idx,
+    weight: 0,
+    count: 0,
+    rSum: 0,
+    gSum: 0,
+    bSum: 0,
+  }));
+
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    const a = data[i + 3];
+    if (a < 128) continue;
+
+    const hsl = rgbToHsl({ r, g, b });
+    // 背景白・真っ黒・無彩色グレーを除外（ただし濃紺・深緑など彩度のある暗色はしっかり拾う）
+    if (hsl.l > 0.92 || hsl.l < 0.03 || hsl.s < 0.16) continue;
+    if (hsl.l < 0.08 && hsl.s < 0.22) continue;
+
+    // 肌色帯（明るめオレンジ〜桃色）を抑制し、髪・帽子・衣装の色を優先する
+    const isSkinTone =
+      hsl.h >= 8 &&
+      hsl.h <= 52 &&
+      hsl.l >= 0.58 &&
+      r > g &&
+      g > b;
+
+    const satWeight = 0.75 + hsl.s * 1.25;
+    const lumWeight = hsl.l > 0.85 || hsl.l < 0.06 ? 0.55 : 1.0;
+    const skinPenalty = isSkinTone ? 0.1 : 1.0;
+    const w = satWeight * lumWeight * skinPenalty;
+
+    const binIdx = Math.floor(hsl.h / (360 / BINS)) % BINS;
+    const bin = bins[binIdx];
+    bin.weight += w;
+    bin.count += 1;
+    bin.rSum += r * w;
+    bin.gSum += g * w;
+    bin.bSum += b * w;
+  }
+
+  // 隣接±1ビン（±15°）を加味してスコアを算出するが、代表色はそのビン中心で濁りを防ぐ
+  const clusters = bins.map((b, i) => {
+    const prev = bins[(i - 1 + BINS) % BINS];
+    const next = bins[(i + 1) % BINS];
+    const totalWeight = b.weight + prev.weight * 0.45 + next.weight * 0.45;
+    const isPeak = b.weight >= prev.weight && b.weight >= next.weight;
+    const wSum = b.weight;
+    const r = wSum > 0 ? b.rSum / wSum : 0;
+    const g = wSum > 0 ? b.gSum / wSum : 0;
+    const bl = wSum > 0 ? b.bSum / wSum : 0;
+    const hex = rgbToHex({ r, g, b: bl });
+    const hue = (i + 0.5) * (360 / BINS);
+    return {
+      idx: i,
+      hue,
+      weight: totalWeight,
+      rawWeight: b.weight,
+      isPeak,
+      hex,
+    };
+  });
+
+  // 局所ピークを優先し、次にスコア順
+  clusters.sort((a, b) => {
+    if (a.isPeak !== b.isPeak) return a.isPeak ? -1 : 1;
+    return b.weight - a.weight;
+  });
+
+  const picked: typeof clusters = [];
+  const tryPick = (minHueGap: number, minWeight: number) => {
+    for (const c of clusters) {
+      if (picked.length >= 3) break;
+      if (c.rawWeight <= 0 || c.weight < minWeight) continue;
+      if (picked.some((p) => hueDistance(p.hue, c.hue) < minHueGap)) continue;
+      picked.push(c);
+    }
+  };
+
+  // 1巡目: しっかり色相が離れた上位3色（38°以上離す）
+  tryPick(38, 0.5);
+  // 2巡目: 3色未満なら少し緩めて拾う（22°以上離す）
+  if (picked.length < 3) {
+    tryPick(22, 0.5);
+  }
+
+  if (picked.length === 0) {
+    return fallback;
+  }
+
+  const derived = deriveHarmoniousColors(picked[0].hex);
+  return {
+    primary: picked[0].hex,
+    secondary: picked[1]?.hex ?? derived.secondary,
+    tertiary: picked[2]?.hex ?? derived.tertiary,
+  };
+}
+
+/**
+ * 立ち絵/アイコン画像からメインカラーを抽出する（後方互換用）。
+ */
+export function extractPrimaryColorFromImage(img: HTMLImageElement): string {
+  return extractColorsFromImage(img).primary;
+}
