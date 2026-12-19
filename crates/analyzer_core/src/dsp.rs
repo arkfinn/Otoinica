@@ -1,6 +1,6 @@
 use std::f64::consts::PI;
 
-use crate::parser::WavHeader;
+pub use crate::wav::decode_wav_mono;
 
 #[derive(Debug, Clone)]
 pub struct AudioFeatures {
@@ -19,81 +19,6 @@ pub struct AudioFeatures {
     /// F0が取得できない場合は中高域フォルマント帯(700-2400Hz) / 低域胸鳴り帯(150-550Hz)のdB比へフォールバックする。
     /// 正に大きいほど軽快・抜け寄り（ライト）、負に大きいほど低次倍音が厚く丸みのある声質（リッチ）。
     pub body_ratio_db: f64,
-}
-
-/// WAVバイト列からモノラルf64サンプル（-1.0..=1.0）を抽出する。
-pub fn decode_wav_mono(bytes: &[u8], header: &WavHeader) -> Option<Vec<f64>> {
-    if header.channels == 0 || header.data_offset >= bytes.len() {
-        return None;
-    }
-    let available = bytes.len() - header.data_offset;
-    let data_len = header.data_len.min(available);
-    let bytes_per_sample = (header.bits_per_sample / 8) as usize;
-    if bytes_per_sample == 0 {
-        return None;
-    }
-    let frame_size = bytes_per_sample * header.channels as usize;
-    if frame_size == 0 {
-        return None;
-    }
-    // 長すぎるWAVは先頭6秒相当に制限してメモリと処理時間を抑える
-    let max_frames = (header.sample_rate as usize).saturating_mul(6).max(2048);
-    let frame_count = (data_len / frame_size).min(max_frames);
-    let mut out = Vec::with_capacity(frame_count);
-    let channels = header.channels as usize;
-
-    for f in 0..frame_count {
-        let frame_start = header.data_offset + f * frame_size;
-        let mut acc = 0.0_f64;
-        for c in 0..channels {
-            let off = frame_start + c * bytes_per_sample;
-            let sample = match (header.audio_format, header.bits_per_sample) {
-                (1, 8) => (bytes[off] as f64 - 128.0) / 128.0,
-                (1, 16) => {
-                    let v = i16::from_le_bytes([bytes[off], bytes[off + 1]]);
-                    v as f64 / 32768.0
-                }
-                (1, 24) => {
-                    let b0 = bytes[off] as i32;
-                    let b1 = (bytes[off + 1] as i32) << 8;
-                    let b2 = (bytes[off + 2] as i32) << 16;
-                    let raw = b0 | b1 | b2;
-                    let signed = if raw & 0x80_0000 != 0 {
-                        raw | !0xFF_FFFF
-                    } else {
-                        raw
-                    };
-                    signed as f64 / 8_388_608.0
-                }
-                (1, 32) => {
-                    let v = i32::from_le_bytes([
-                        bytes[off],
-                        bytes[off + 1],
-                        bytes[off + 2],
-                        bytes[off + 3],
-                    ]);
-                    v as f64 / 2_147_483_648.0
-                }
-                (3, 32) => {
-                    let v = f32::from_le_bytes([
-                        bytes[off],
-                        bytes[off + 1],
-                        bytes[off + 2],
-                        bytes[off + 3],
-                    ]);
-                    if v.is_finite() {
-                        (v as f64).clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    }
-                }
-                _ => return None,
-            };
-            acc += sample;
-        }
-        out.push(acc / channels as f64);
-    }
-    Some(out)
 }
 
 /// In-place Radix-2 Cooley-Tukey FFT（nは2の累乗）
@@ -175,21 +100,14 @@ fn estimate_f0_autocorr(frame: &[f64], sample_rate: f64) -> (f64, f64) {
     }
 }
 
-pub fn extract_audio_features(
-    samples: &[f64],
-    sample_rate: f64,
-    frq_f0_hint: Option<f64>,
-) -> Option<AudioFeatures> {
-    if samples.len() < 256 || sample_rate <= 0.0 {
-        return None;
-    }
-    let n_fft = 2048usize;
-    let hop = 512usize;
-    let hann: Vec<f64> = (0..n_fft)
-        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f64 / (n_fft - 1) as f64).cos()))
-        .collect();
+struct EnvelopeStats {
+    env: Vec<f64>,
+    env_hop: usize,
+    rms_peak: f64,
+    rms_mean: f64,
+}
 
-    // RMS包絡線
+fn compute_rms_envelope(samples: &[f64], sample_rate: f64) -> Option<EnvelopeStats> {
     let env_win = (sample_rate * 0.015).round().max(128.0) as usize;
     let env_hop = (env_win / 2).max(64);
     let mut env = Vec::new();
@@ -220,8 +138,17 @@ pub fn extract_audio_features(
         raw_rms_mean
     };
 
-    // 局所オンセット最大勾配（連続音の複数モーラや前無音・後ピークに影響されない真の立ち上がり速度）
-    // 有声レベル（peakの15%以上）へ向かう急激なRMS増加（dB/ms換算相当）の最大値からキレのある立ち上がりを評価する
+    Some(EnvelopeStats {
+        env,
+        env_hop,
+        rms_peak,
+        rms_mean,
+    })
+}
+
+/// 局所オンセット最大勾配（連続音の複数モーラや前無音・後ピークに影響されない真の立ち上がり速度）
+/// 有声レベル（peakの15%以上）へ向かう急激なRMS増加（dB/ms換算相当）の最大値からキレのある立ち上がりを評価する。
+fn compute_attack_slope(env: &[f64], rms_peak: f64, env_hop: usize, sample_rate: f64) -> f64 {
     let rise_floor = rms_peak * 0.05;
     let rise_valid_target = rms_peak * 0.22;
     let hop_ms = (env_hop as f64 / sample_rate) * 1000.0;
@@ -239,9 +166,7 @@ pub fn extract_audio_features(
                 let slope = db_diff / dt_ms;
                 if slope.is_finite() && slope > 0.0 {
                     slopes.push(slope);
-                    if slope > best_slope_db_per_ms {
-                        best_slope_db_per_ms = slope;
-                    }
+                    best_slope_db_per_ms = best_slope_db_per_ms.max(slope);
                 }
             }
         }
@@ -254,9 +179,27 @@ pub fn extract_audio_features(
         best_slope_db_per_ms
     };
     // 0.10 dB/ms 以下でなめらか(-1.0)、1.20 dB/ms 以上で鋭い(+1.0)
-    let attack_slope = ((onset_slope - 0.10) / 1.10 * 2.0 - 1.0).clamp(-1.0, 1.0);
+    ((onset_slope - 0.10) / 1.10 * 2.0 - 1.0).clamp(-1.0, 1.0)
+}
 
-    // 有効フレームに対してFFTスペクトル平均を取る
+struct SpectrumSummary {
+    avg_mag: Vec<f64>,
+    f0_estimates: Vec<f64>,
+    corr_estimates: Vec<f64>,
+}
+
+fn compute_average_spectrum(
+    samples: &[f64],
+    sample_rate: f64,
+    frq_f0_hint: Option<f64>,
+    rms_peak: f64,
+    n_fft: usize,
+) -> SpectrumSummary {
+    let hop = 512usize;
+    let hann: Vec<f64> = (0..n_fft)
+        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f64 / (n_fft - 1) as f64).cos()))
+        .collect();
+
     let active_threshold = rms_peak * 0.25;
     let half_bins = n_fft / 2;
     let mut avg_mag = vec![0.0_f64; half_bins];
@@ -318,7 +261,23 @@ pub fn extract_audio_features(
         *v /= frame_count as f64;
     }
 
-    let bin_hz = sample_rate / n_fft as f64;
+    SpectrumSummary {
+        avg_mag,
+        f0_estimates,
+        corr_estimates,
+    }
+}
+
+struct BandMetrics {
+    spectral_centroid_hz: f64,
+    spectral_tilt_db: f64,
+    spectral_flatness: f64,
+    body_ratio_fallback_db: f64,
+    high_harmonic_ratio: f64,
+    total_e: f64,
+}
+
+fn compute_band_metrics(avg_mag: &[f64], bin_hz: f64) -> BandMetrics {
     let mut cent_num = 0.0_f64;
     let mut cent_den = 0.0_f64;
     let mut low_e = 0.0_f64;
@@ -372,13 +331,6 @@ pub fn extract_audio_features(
     } else {
         0.2
     };
-
-    let periodicity = if !corr_estimates.is_empty() {
-        corr_estimates.iter().sum::<f64>() / corr_estimates.len() as f64
-    } else {
-        0.5
-    };
-
     let spectral_centroid_hz = if cent_den > 1e-12 {
         cent_num / cent_den
     } else {
@@ -400,6 +352,118 @@ pub fn extract_audio_features(
         0.2
     };
 
+    BandMetrics {
+        spectral_centroid_hz,
+        spectral_tilt_db,
+        spectral_flatness,
+        body_ratio_fallback_db,
+        high_harmonic_ratio,
+        total_e,
+    }
+}
+
+fn local_peak_mag(avg_mag: &[f64], bin_hz: f64, freq_hz: f64) -> f64 {
+    let center_bin = (freq_hz / bin_hz).round() as isize;
+    let half_bins = avg_mag.len();
+    let mut best = 0.0_f64;
+    for delta in -1..=1 {
+        let b = center_bin + delta;
+        if b >= 0 && (b as usize) < half_bins {
+            best = best.max(avg_mag[b as usize]);
+        }
+    }
+    best
+}
+
+fn compute_body_ratio_db(
+    avg_mag: &[f64],
+    bin_hz: f64,
+    estimated_f0: f64,
+    sample_rate: f64,
+    fallback_db: f64,
+) -> f64 {
+    // 収録音階(F0)による帯域跨ぎを避けるため、F0が取れる場合は
+    // H4-H8（中高域倍音） / H2-H3（低次倍音）の相対dB比を使う。
+    if estimated_f0 <= 55.0 || estimated_f0 * 4.0 >= sample_rate * 0.45 {
+        return fallback_db - 10.0;
+    }
+    let h2 = local_peak_mag(avg_mag, bin_hz, estimated_f0 * 2.0);
+    let h3 = local_peak_mag(avg_mag, bin_hz, estimated_f0 * 3.0);
+    let low_harm_e = h2 * h2 + h3 * h3;
+    let mut upper_harm_e = 0.0_f64;
+    for h in 4..=8 {
+        let f = estimated_f0 * h as f64;
+        if f < sample_rate * 0.45 {
+            let m = local_peak_mag(avg_mag, bin_hz, f);
+            upper_harm_e += m * m;
+        }
+    }
+    if low_harm_e > 1e-18 && upper_harm_e > 1e-18 {
+        (10.0 * (upper_harm_e / low_harm_e).log10()).clamp(-30.0, 20.0)
+    } else {
+        fallback_db - 10.0
+    }
+}
+
+fn compute_hnr_approx(
+    avg_mag: &[f64],
+    bin_hz: f64,
+    estimated_f0: f64,
+    total_e: f64,
+    spectral_flatness: f64,
+    periodicity: f64,
+) -> f64 {
+    if estimated_f0 <= 50.0 || total_e <= 1e-12 {
+        // F0が取れない場合: 周期性の低さとスペクトル平坦度で素直にざらつき寄りへ
+        return ((1.0 - spectral_flatness * 4.0) * 0.45 + periodicity * 0.35).clamp(0.05, 0.55);
+    }
+    let half_bins = avg_mag.len();
+    let mut harmonic_e = 0.0_f64;
+    let max_harm = (4500.0 / estimated_f0).floor() as usize;
+    for h in 1..=max_harm.min(24) {
+        let center_bin = (estimated_f0 * h as f64 / bin_hz).round() as isize;
+        if center_bin >= 0 && (center_bin as usize) < half_bins {
+            let best_m = local_peak_mag(avg_mag, bin_hz, estimated_f0 * h as f64);
+            harmonic_e += best_m * best_m;
+        }
+    }
+    (harmonic_e / total_e).clamp(0.0, 1.0)
+}
+
+pub fn extract_audio_features(
+    samples: &[f64],
+    sample_rate: f64,
+    frq_f0_hint: Option<f64>,
+) -> Option<AudioFeatures> {
+    if samples.len() < 256 || sample_rate <= 0.0 {
+        return None;
+    }
+    let n_fft = 2048usize;
+
+    let env_stats = compute_rms_envelope(samples, sample_rate)?;
+    let attack_slope = compute_attack_slope(
+        &env_stats.env,
+        env_stats.rms_peak,
+        env_stats.env_hop,
+        sample_rate,
+    );
+    let SpectrumSummary {
+        avg_mag,
+        mut f0_estimates,
+        corr_estimates,
+    } = compute_average_spectrum(samples, sample_rate, frq_f0_hint, env_stats.rms_peak, n_fft);
+    let rms_mean = env_stats.rms_mean;
+    let rms_peak = env_stats.rms_peak;
+
+    let bin_hz = sample_rate / n_fft as f64;
+    let bands = compute_band_metrics(&avg_mag, bin_hz);
+
+    let periodicity = if !corr_estimates.is_empty() {
+        corr_estimates.iter().sum::<f64>() / corr_estimates.len() as f64
+    } else {
+        0.5
+    };
+
     let estimated_f0 = if let Some(hint) = frq_f0_hint {
         hint
     } else if !f0_estimates.is_empty() {
@@ -409,90 +473,43 @@ pub fn extract_audio_features(
         0.0
     };
 
-    // 狭帯域ピーク取得ヘルパー（H1/H2 と HNR で使用）
-    let local_peak_mag = |freq_hz: f64| -> f64 {
-        let center_bin = (freq_hz / bin_hz).round() as isize;
-        let mut best = 0.0_f64;
-        for delta in -1..=1 {
-            let b = center_bin + delta;
-            if b >= 0 && (b as usize) < half_bins {
-                best = best.max(avg_mag[b as usize]);
-            }
-        }
-        best
-    };
-
     // H1 - H2 (dB): 正に大きいほど基音優位（息・エアリー）、負〜小さいほど第2倍音優位（芯・ソリッド）
     let h1_h2_db = if estimated_f0 > 55.0 && estimated_f0 * 2.0 < sample_rate * 0.45 {
-        let h1 = local_peak_mag(estimated_f0).max(1e-9);
-        let h2 = local_peak_mag(estimated_f0 * 2.0).max(1e-9);
+        let h1 = local_peak_mag(&avg_mag, bin_hz, estimated_f0).max(1e-9);
+        let h2 = local_peak_mag(&avg_mag, bin_hz, estimated_f0 * 2.0).max(1e-9);
         (20.0 * (h1 / h2).log10()).clamp(-20.0, 24.0)
     } else {
         6.0
     };
 
-    // 声の厚み (body_ratio_db): 収録音階(F0)による帯域跨ぎを避けるため、
-    // F0が取れる場合は H4-H8（中高域倍音） / H2-H3（低次倍音）の相対dB比を使う。
-    // H1（息成分）を除外して texture 軸との干渉も抑える。
-    let body_ratio_db = if estimated_f0 > 55.0 && estimated_f0 * 4.0 < sample_rate * 0.45 {
-        let h2 = local_peak_mag(estimated_f0 * 2.0);
-        let h3 = local_peak_mag(estimated_f0 * 3.0);
-        let low_harm_e = h2 * h2 + h3 * h3;
-        let mut upper_harm_e = 0.0_f64;
-        for h in 4..=8 {
-            let f = estimated_f0 * h as f64;
-            if f < sample_rate * 0.45 {
-                let m = local_peak_mag(f);
-                upper_harm_e += m * m;
-            }
-        }
-        if low_harm_e > 1e-18 && upper_harm_e > 1e-18 {
-            (10.0 * (upper_harm_e / low_harm_e).log10()).clamp(-30.0, 20.0)
-        } else {
-            body_ratio_fallback_db - 10.0
-        }
-    } else {
-        body_ratio_fallback_db - 10.0
-    };
-
-    // HNR近似: 推定F0整数倍の局所ピークビン（単一最大ビン中心）のみを調波エネルギーとして集計し、
-    // F0不明時（ささやき・無声寄り）はクリアへ倒れないよう平坦度と周期性から控えめに算出する
-    let hnr_approx = if estimated_f0 > 50.0 && total_e > 1e-12 {
-        let mut harmonic_e = 0.0_f64;
-        let max_harm = (4500.0 / estimated_f0).floor() as usize;
-        for h in 1..=max_harm.min(24) {
-            let center_bin = (estimated_f0 * h as f64 / bin_hz).round() as isize;
-            if center_bin >= 0 && (center_bin as usize) < half_bins {
-                let mut best_b = center_bin as usize;
-                let mut best_m = avg_mag[best_b];
-                for delta in [-1isize, 1isize] {
-                    let b = center_bin + delta;
-                    if b >= 0 && (b as usize) < half_bins && avg_mag[b as usize] > best_m {
-                        best_m = avg_mag[b as usize];
-                        best_b = b as usize;
-                    }
-                }
-                harmonic_e += avg_mag[best_b] * avg_mag[best_b];
-            }
-        }
-        (harmonic_e / total_e).clamp(0.0, 1.0)
-    } else {
-        // F0が取れない場合: 周期性の低さとスペクトル平坦度で素直にざらつき寄りへ
-        ((1.0 - spectral_flatness * 4.0) * 0.45 + periodicity * 0.35).clamp(0.05, 0.55)
-    };
+    let body_ratio_db = compute_body_ratio_db(
+        &avg_mag,
+        bin_hz,
+        estimated_f0,
+        sample_rate,
+        bands.body_ratio_fallback_db,
+    );
+    let hnr_approx = compute_hnr_approx(
+        &avg_mag,
+        bin_hz,
+        estimated_f0,
+        bands.total_e,
+        bands.spectral_flatness,
+        periodicity,
+    );
 
     Some(AudioFeatures {
         estimated_f0,
-        spectral_centroid_hz,
-        spectral_tilt_db,
+        spectral_centroid_hz: bands.spectral_centroid_hz,
+        spectral_tilt_db: bands.spectral_tilt_db,
         hnr_approx,
         h1_h2_db,
-        spectral_flatness,
+        spectral_flatness: bands.spectral_flatness,
         periodicity,
         attack_slope,
         rms_mean,
         rms_peak,
-        high_harmonic_ratio,
+        high_harmonic_ratio: bands.high_harmonic_ratio,
         body_ratio_db,
     })
 }

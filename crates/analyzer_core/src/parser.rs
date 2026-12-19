@@ -201,10 +201,10 @@ pub struct CharacterMeta {
 
 fn unquote_yaml_value(raw: &str) -> String {
     let s = raw.trim();
-    if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
-        if s.len() >= 2 {
-            return s[1..s.len() - 1].to_string();
-        }
+    if ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+        && s.len() >= 2
+    {
+        return s[1..s.len() - 1].to_string();
     }
     s.to_string()
 }
@@ -242,10 +242,11 @@ pub fn parse_character_yaml(text: &str) -> CharacterMeta {
             if let Some((k, v)) = item.split_once(':') {
                 let key = k.trim();
                 let val = unquote_yaml_value(v);
-                if matches!(key, "suffix" | "prefix" | "label" | "name") && !val.is_empty() {
-                    if !meta.subbank_labels.contains(&val) {
-                        meta.subbank_labels.push(val);
-                    }
+                if matches!(key, "suffix" | "prefix" | "label" | "name")
+                    && !val.is_empty()
+                    && !meta.subbank_labels.contains(&val)
+                {
+                    meta.subbank_labels.push(val);
                 }
             }
         }
@@ -279,115 +280,4 @@ pub fn parse_character_txt(text: &str) -> CharacterTxtMeta {
     meta
 }
 
-#[derive(Debug, Clone)]
-pub struct WavHeader {
-    pub audio_format: u16,
-    pub channels: u16,
-    pub sample_rate: u32,
-    pub bits_per_sample: u16,
-    pub data_offset: usize,
-    pub data_len: usize,
-}
-
-pub fn parse_wav_header(bytes: &[u8]) -> Result<WavHeader, String> {
-    if bytes.len() < 12 {
-        return Err("WAVヘッダ長が不足しています".to_string());
-    }
-    if &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err("RIFF/WAVEシグネチャが不正です".to_string());
-    }
-
-    let mut pos = 12usize;
-    let mut audio_format = 0u16;
-    let mut channels = 0u16;
-    let mut sample_rate = 0u32;
-    let mut bits_per_sample = 0u16;
-    let mut found_fmt = false;
-    let mut data_offset = 0usize;
-    let mut data_len = 0usize;
-    let mut found_data = false;
-
-    while pos + 8 <= bytes.len() {
-        let chunk_id = &bytes[pos..pos + 4];
-        let chunk_size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        let payload_start = pos + 8;
-
-        if chunk_id == b"fmt " {
-            if payload_start + 16 > bytes.len() {
-                return Err("fmtチャンクが途中で切れています".to_string());
-            }
-            audio_format =
-                u16::from_le_bytes(bytes[payload_start..payload_start + 2].try_into().unwrap());
-            channels = u16::from_le_bytes(
-                bytes[payload_start + 2..payload_start + 4]
-                    .try_into()
-                    .unwrap(),
-            );
-            sample_rate = u32::from_le_bytes(
-                bytes[payload_start + 4..payload_start + 8]
-                    .try_into()
-                    .unwrap(),
-            );
-            bits_per_sample = u16::from_le_bytes(
-                bytes[payload_start + 14..payload_start + 16]
-                    .try_into()
-                    .unwrap(),
-            );
-            found_fmt = true;
-        } else if chunk_id == b"data" {
-            data_offset = payload_start;
-            data_len = chunk_size;
-            found_data = true;
-            if found_fmt {
-                break;
-            }
-        }
-
-        // チャンクサイズは偶数バイト境界にパディングされる
-        let step = chunk_size.saturating_add(chunk_size & 1);
-        match payload_start.checked_add(step) {
-            Some(next) if next > pos => pos = next,
-            _ => break,
-        }
-    }
-
-    if !found_fmt {
-        return Err("fmtチャンクが見つかりません".to_string());
-    }
-    if !found_data {
-        // headerOnly でdata開始前に切れていない限りエラー
-        return Err("dataチャンクが見つかりません".to_string());
-    }
-
-    Ok(WavHeader {
-        audio_format,
-        channels,
-        sample_rate,
-        bits_per_sample,
-        data_offset,
-        data_len,
-    })
-}
-
-pub fn validate_wav_header(path: &str, header: &WavHeader) -> Option<AnomalyItem> {
-    let mut issues = Vec::new();
-    if header.sample_rate != 44100 && header.sample_rate != 48000 {
-        issues.push(format!("{}Hz", header.sample_rate));
-    }
-    if header.bits_per_sample != 16 && header.bits_per_sample != 24 {
-        issues.push(format!("{}bit", header.bits_per_sample));
-    }
-    if header.channels != 1 {
-        issues.push(format!("{}ch", header.channels));
-    }
-    if issues.is_empty() {
-        return None;
-    }
-    Some(AnomalyItem {
-        severity: AnomalySeverity::Warn,
-        code: AnomalyCode::WavMismatch,
-        path: path.to_string(),
-        alias: None,
-        detail: format!("推奨仕様(44.1/48kHz, 16/24bit, 1ch)と不一致: {}", issues.join(", ")),
-    })
-}
+pub use crate::wav::{parse_wav_header, validate_wav_header, WavHeader};

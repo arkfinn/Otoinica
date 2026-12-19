@@ -148,6 +148,21 @@ proptest! {
     }
 
     #[test]
+    fn prop_parse_note_name_unicode_accidentals_match_ascii(
+        note in prop::sample::select(vec!['C', 'D', 'E', 'F', 'G', 'A', 'B', 'c', 'd', 'e', 'f', 'g', 'a', 'b']),
+        octave in -1i32..=9i32,
+        is_sharp in any::<bool>(),
+    ) {
+        let (ascii, unicode) = if is_sharp { ("#", "♯") } else { ("b", "♭") };
+        let ascii_str = format!("{}{}{}", note, ascii, octave);
+        let unicode_str = format!("{}{}{}", note, unicode, octave);
+        let parsed_ascii = parse_note_name(&ascii_str);
+        let parsed_unicode = parse_note_name(&unicode_str);
+        prop_assert!(parsed_ascii.is_some());
+        prop_assert_eq!(parsed_unicode, parsed_ascii, "ascii={} unicode={}", ascii_str, unicode_str);
+    }
+
+    #[test]
     fn prop_extract_note_from_text_never_panics_and_in_range(s in "\\PC*") {
         if let Some(midi) = extract_note_from_text(&s) {
             prop_assert!(midi.is_finite());

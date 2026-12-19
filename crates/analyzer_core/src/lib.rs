@@ -1,172 +1,31 @@
+pub mod bank;
 pub mod classify;
 pub mod dsp;
+pub mod frq;
+pub mod metrics;
 pub mod model;
 pub mod parser;
 pub mod pitch;
+pub mod wav;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use classify::{classify_voice, round1, round3};
-use dsp::{decode_wav_mono, extract_audio_features, AudioFeatures};
+use bank::{dir_depth, infer_emotion_name, is_breath_wav_path, BankContext, BankRoot};
+use classify::classify_voice;
+use dsp::extract_audio_features;
+use frq::{analyze_frq, parse_frq};
+use metrics::{average_bipolar, average_radar, summarize_emotion, EmotionBucket};
 use model::{
     AnalysisInput, AnalysisOutput, AnalysisSummary, AnomalyCode, AnomalyItem, AnomalySeverity,
     BipolarBars, EmotionSummary, RadarMetrics,
 };
 use parser::{
     check_missing_wavs, decode_text_auto, join_path, normalize_rel_path, parent_dir,
-    parse_character_txt, parse_character_yaml, parse_oto_ini, parse_prefix_map, parse_wav_header,
-    validate_wav_header, OtoEntry, PrefixMapRule,
+    parse_character_txt, parse_character_yaml, parse_oto_ini, parse_prefix_map, OtoEntry,
+    PrefixMapRule,
 };
-use pitch::{
-    analyze_frq, extract_note_from_text, hz_to_midi, median, midi_to_hz, midi_to_note_name,
-    parse_frq, parse_note_name,
-};
-
-#[derive(Debug, Clone)]
-struct BankRoot {
-    dir: String,
-    depth: usize,
-    name: Option<String>,
-    image_path: Option<String>,
-}
-
-fn dir_depth(dir: &str) -> usize {
-    if dir.is_empty() {
-        0
-    } else {
-        dir.split('/').count()
-    }
-}
-
-fn is_pitch_only_folder_name(name: &str) -> bool {
-    let s = name.trim();
-    if s.is_empty() {
-        return false;
-    }
-    if parse_note_name(s).is_some() {
-        return true;
-    }
-    // 「高音囁きC5」「一番低い囁きG3」のように末尾に音階名だけが付いているフォルダも音階サブフォルダ扱い
-    if s.chars().count() <= 16 && extract_note_from_text(s).is_some() {
-        let lower = s.to_lowercase();
-        let has_pitch_word = lower.contains("高音")
-            || lower.contains("低音")
-            || lower.contains("低く")
-            || lower.contains("高く")
-            || lower.contains("中音")
-            || lower.contains("裏声")
-            || lower.contains("出しやすい");
-        if has_pitch_word {
-            return true;
-        }
-    }
-    false
-}
-
-fn find_matching_bank_root<'a>(rel_path: &str, bank_roots: &'a [BankRoot]) -> Option<&'a BankRoot> {
-    let dir = parent_dir(rel_path);
-    let mut best: Option<&BankRoot> = None;
-    for root in bank_roots {
-        let matches = if root.dir.is_empty() {
-            true
-        } else {
-            dir == root.dir || dir.starts_with(&format!("{}/", root.dir))
-        };
-        if matches {
-            match best {
-                None => best = Some(root),
-                Some(prev) if root.depth > prev.depth => best = Some(root),
-                _ => {}
-            }
-        }
-    }
-    best
-}
-
-fn infer_emotion_name(
-    rel_path: &str,
-    bank_roots: &[BankRoot],
-    main_bank_dir: Option<&str>,
-    subbank_labels: &[String],
-    prefix_rules: &[PrefixMapRule],
-    root_folder_name: Option<&str>,
-) -> String {
-    // 1. 複数の character.txt / character.yaml がある統合音源では最長一致する音源ルートで分類
-    if bank_roots.len() >= 2 {
-        if let Some(matched) = find_matching_bank_root(rel_path, bank_roots) {
-            if let Some(name) = &matched.name {
-                if !name.trim().is_empty() {
-                    return name.trim().to_string();
-                }
-            }
-            let leaf = matched.dir.rsplit('/').next().unwrap_or(&matched.dir);
-            if Some(matched.dir.as_str()) == main_bank_dir || leaf.is_empty() {
-                return "通常".to_string();
-            }
-            return leaf.to_string();
-        }
-    }
-
-    // 2. 単一 character.yaml + subbanks のラベル一致
-    let lower = rel_path.to_lowercase();
-    for label in subbank_labels {
-        if lower.contains(&label.to_lowercase()) {
-            return label.clone();
-        }
-    }
-
-    // 3. prefix.map の接尾辞/接頭辞一致（ただし A4/C4/F4 のような音階名のみは表情として分けない）
-    for rule in prefix_rules {
-        if !rule.suffix.is_empty() && rel_path.contains(&rule.suffix) {
-            let label = rule.suffix.trim_start_matches('_').trim();
-            if !label.is_empty() && !is_pitch_only_folder_name(label) {
-                return label.to_string();
-            }
-        }
-        if !rule.prefix.is_empty() && rel_path.contains(&rule.prefix) {
-            let label = rule.prefix.trim_end_matches('_').trim();
-            if !label.is_empty() && !is_pitch_only_folder_name(label) {
-                return label.to_string();
-            }
-        }
-    }
-
-    // 4. フォルダ名からのフォールバック（音階サブフォルダは親へ統合）
-    let mut dir = parent_dir(rel_path);
-    while !dir.is_empty() {
-        let leaf = dir.rsplit('/').next().unwrap_or(&dir);
-        if let Some(root) = root_folder_name {
-            if leaf == root {
-                return "通常".to_string();
-            }
-        }
-        if is_pitch_only_folder_name(leaf) {
-            dir = parent_dir(&dir);
-            continue;
-        }
-        return leaf.to_string();
-    }
-    "通常".to_string()
-}
-
-fn is_breath_wav_path(rel_path: &str) -> bool {
-    let lower = rel_path.to_lowercase();
-    for seg in lower.split('/') {
-        if seg.contains("breath")
-            || seg.contains("br_")
-            || seg.contains("_br")
-            || seg.contains("ブレス")
-            || seg.contains("語尾息")
-            || seg == "息"
-            || seg.contains("inhale")
-            || seg.contains("exhale")
-            || seg.contains("gasp")
-        {
-            return true;
-        }
-    }
-    false
-}
+use pitch::{extract_note_from_text, hz_to_midi, midi_to_note_name, parse_note_name};
+use wav::{decode_wav_mono, parse_wav_header, validate_wav_header};
 
 fn stem_key(path: &str) -> String {
     let normalized = normalize_rel_path(path).to_lowercase();
@@ -190,44 +49,48 @@ fn frq_to_wav_stem_key(frq_path: &str) -> String {
     lower
 }
 
-fn average_bipolar(list: &[BipolarBars]) -> BipolarBars {
-    if list.is_empty() {
-        return BipolarBars::default();
-    }
-    let n = list.len() as f64;
-    let mut pitch_band = 0.0;
-    let mut texture = 0.0;
-    let mut clarity = 0.0;
-    let mut brightness = 0.0;
-    let mut attack = 0.0;
-    for b in list {
-        pitch_band += b.pitch_band;
-        texture += b.texture;
-        clarity += b.clarity;
-        brightness += b.brightness;
-        attack += b.attack;
-    }
-    BipolarBars {
-        pitch_band: round3((pitch_band / n).clamp(-1.0, 1.0)),
-        texture: round3((texture / n).clamp(-1.0, 1.0)),
-        clarity: round3((clarity / n).clamp(-1.0, 1.0)),
-        brightness: round3((brightness / n).clamp(-1.0, 1.0)),
-        attack: round3((attack / n).clamp(-1.0, 1.0)),
-    }
+struct PackIndex {
+    anomalies: Vec<AnomalyItem>,
+    warnings: Vec<String>,
+    encoding_fallbacks: Vec<String>,
+    oto_entries: Vec<OtoEntry>,
+    prefix_rules: Vec<PrefixMapRule>,
+    singer_name: Option<String>,
+    main_image_path: Option<String>,
+    subbank_labels: Vec<String>,
+    bank_roots: Vec<BankRoot>,
+    main_bank_dir: Option<String>,
+    root_folder_name: Option<String>,
+    frq_f0_by_stem: HashMap<String, f64>,
+    frq_instability_by_stem: HashMap<String, f64>,
+    total_frq_count: usize,
+    total_wav_count: usize,
 }
 
-pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
+fn register_bank_root<'a>(
+    bank_roots_map: &'a mut BTreeMap<String, BankRoot>,
+    dir: &str,
+) -> &'a mut BankRoot {
+    bank_roots_map
+        .entry(dir.to_string())
+        .or_insert_with(|| BankRoot {
+            depth: dir_depth(dir),
+            dir: dir.to_string(),
+            name: None,
+            image_path: None,
+        })
+}
+
+/// Phase 1: メタデータ・設定・.frq・WAV存在一覧を収集する。
+fn collect_pack_index(input: &AnalysisInput) -> PackIndex {
     let mut anomalies: Vec<AnomalyItem> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut encoding_fallbacks: Vec<String> = Vec::new();
     let mut oto_entries: Vec<OtoEntry> = Vec::new();
     let mut prefix_rules: Vec<PrefixMapRule> = Vec::new();
-    let mut singer_name: Option<String> = None;
-    let mut main_image_path: Option<String> = None;
     let mut subbank_labels: Vec<String> = Vec::new();
     let mut bank_roots_map: BTreeMap<String, BankRoot> = BTreeMap::new();
 
-    // ルートフォルダ名を最初のファイルパスから推定
     let root_folder_name: Option<String> = input
         .files
         .first()
@@ -241,7 +104,6 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
     let mut total_frq_count = 0usize;
     let mut total_wav_count = 0usize;
 
-    // 1st pass: メタデータ・設定・.frq・WAV存在一覧を集める
     for file in &input.files {
         let norm_path = normalize_rel_path(&file.path);
         let lower = norm_path.to_lowercase();
@@ -254,12 +116,7 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
             }
             let meta = parse_character_yaml(&dec.text);
             let dir = parent_dir(&norm_path);
-            let entry = bank_roots_map.entry(dir.clone()).or_insert_with(|| BankRoot {
-                depth: dir_depth(&dir),
-                dir: dir.clone(),
-                name: None,
-                image_path: None,
-            });
+            let entry = register_bank_root(&mut bank_roots_map, &dir);
             if meta.name.is_some() {
                 entry.name = meta.name.clone();
             }
@@ -278,12 +135,7 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
             }
             let meta = parse_character_txt(&dec.text);
             let dir = parent_dir(&norm_path);
-            let entry = bank_roots_map.entry(dir.clone()).or_insert_with(|| BankRoot {
-                depth: dir_depth(&dir),
-                dir: dir.clone(),
-                name: None,
-                image_path: None,
-            });
+            let entry = register_bank_root(&mut bank_roots_map, &dir);
             if entry.name.is_none() && meta.name.is_some() {
                 entry.name = meta.name;
             }
@@ -338,65 +190,69 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
     let mut bank_roots: Vec<BankRoot> = bank_roots_map.into_values().collect();
     bank_roots.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.dir.cmp(&b.dir)));
     let main_bank_dir = bank_roots.first().map(|b| b.dir.clone());
-    if let Some(main_bank) = bank_roots.first() {
-        if singer_name.is_none() {
-            singer_name = main_bank.name.clone();
-        }
-        if main_image_path.is_none() {
-            main_image_path = main_bank.image_path.clone();
-        }
-    }
-    if main_image_path.is_none() {
-        main_image_path = bank_roots.iter().find_map(|b| b.image_path.clone());
-    }
+    let singer_name = bank_roots.first().and_then(|b| b.name.clone());
+    let main_image_path = bank_roots
+        .first()
+        .and_then(|b| b.image_path.clone())
+        .or_else(|| bank_roots.iter().find_map(|b| b.image_path.clone()));
 
-    // 参照切れチェック
     if !oto_entries.is_empty() {
         anomalies.extend(check_missing_wavs(&oto_entries, &existing_wav_keys));
     }
 
+    PackIndex {
+        anomalies,
+        warnings,
+        encoding_fallbacks,
+        oto_entries,
+        prefix_rules,
+        singer_name,
+        main_image_path,
+        subbank_labels,
+        bank_roots,
+        main_bank_dir,
+        root_folder_name,
+        frq_f0_by_stem,
+        frq_instability_by_stem,
+        total_frq_count,
+        total_wav_count,
+    }
+}
+
+struct BucketCollectionResult {
+    buckets: BTreeMap<String, EmotionBucket>,
+    sampled_wav_count: usize,
+    anomalies: Vec<AnomalyItem>,
+    warnings: Vec<String>,
+}
+
+/// Phase 2: oto.ini エントリ集約・WAVヘッダ検証・抜粋WAVのDSP特徴量抽出。
+fn collect_emotion_buckets(
+    input: &AnalysisInput,
+    index: &PackIndex,
+    ctx: &BankContext<'_>,
+) -> BucketCollectionResult {
     // oto.ini が存在する音源パックでは、oto.ini に登録されたWAVのみを解析対象として
     // カラオケ・インスト・サンプルソング等の同梱資料WAVによる音域・声質の汚染を防ぐ
-    let referenced_wav_keys: HashSet<String> = oto_entries
+    let referenced_wav_keys: HashSet<String> = index
+        .oto_entries
         .iter()
         .map(|e| e.resolved_wav_key.clone())
         .collect();
 
-    // 表情ごとに情報を集約
-    struct EmotionBucket {
-        entry_count: usize,
-        midi_values: Vec<f64>,
-        hz_values: Vec<f64>,
-        instabilities: Vec<f64>,
-        features: Vec<AudioFeatures>,
-        sampled_wavs: usize,
-    }
-
     let mut buckets: BTreeMap<String, EmotionBucket> = BTreeMap::new();
+    let mut anomalies: Vec<AnomalyItem> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     let sample_limit = input.wav_sample_limit_per_emotion.max(1);
     let mut sampled_wav_count = 0usize;
 
     // oto.ini エントリからの音階・件数情報（ブレス専用フォルダは表情バケットを作らない）
-    for entry in &oto_entries {
+    for entry in &index.oto_entries {
         if is_breath_wav_path(&entry.oto_path) || is_breath_wav_path(&entry.wav_filename) {
             continue;
         }
-        let emo = infer_emotion_name(
-            &entry.oto_path,
-            &bank_roots,
-            main_bank_dir.as_deref(),
-            &subbank_labels,
-            &prefix_rules,
-            root_folder_name.as_deref(),
-        );
-        let bucket = buckets.entry(emo).or_insert_with(|| EmotionBucket {
-            entry_count: 0,
-            midi_values: Vec::new(),
-            hz_values: Vec::new(),
-            instabilities: Vec::new(),
-            features: Vec::new(),
-            sampled_wavs: 0,
-        });
+        let emo = infer_emotion_name(&entry.oto_path, ctx);
+        let bucket = buckets.entry(emo).or_default();
         bucket.entry_count += 1;
         if let Some(midi) = extract_note_from_text(&entry.alias)
             .or_else(|| extract_note_from_text(&entry.wav_filename))
@@ -406,13 +262,7 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
         }
     }
 
-    // prefix.map 由来の音階レンジも補強
-    let prefix_midis: Vec<f64> = prefix_rules
-        .iter()
-        .filter_map(|r| parse_note_name(&r.note))
-        .collect();
-
-    // 2nd pass: 全WAVのヘッダ検証 & 抜粋WAVのDSP特徴量抽出
+    // 全WAVのヘッダ検証 & 抜粋WAVのDSP特徴量抽出
     for file in &input.files {
         let norm_path = normalize_rel_path(&file.path);
         let lower = norm_path.to_lowercase();
@@ -438,25 +288,11 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
             continue;
         }
 
-        let emo = infer_emotion_name(
-            &norm_path,
-            &bank_roots,
-            main_bank_dir.as_deref(),
-            &subbank_labels,
-            &prefix_rules,
-            root_folder_name.as_deref(),
-        );
-        let bucket = buckets.entry(emo).or_insert_with(|| EmotionBucket {
-            entry_count: 0,
-            midi_values: Vec::new(),
-            hz_values: Vec::new(),
-            instabilities: Vec::new(),
-            features: Vec::new(),
-            sampled_wavs: 0,
-        });
+        let emo = infer_emotion_name(&norm_path, ctx);
+        let bucket = buckets.entry(emo).or_default();
 
         let stem = stem_key(&norm_path);
-        if let Some(&f0) = frq_f0_by_stem.get(&stem) {
+        if let Some(&f0) = index.frq_f0_by_stem.get(&stem) {
             bucket.hz_values.push(f0);
             let midi = hz_to_midi(f0);
             if (40.0..=90.0).contains(&midi) {
@@ -483,7 +319,7 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
         } else if let Some(midi) = extract_note_from_text(&norm_path) {
             bucket.midi_values.push(midi);
         }
-        if let Some(&inst) = frq_instability_by_stem.get(&stem) {
+        if let Some(&inst) = index.frq_instability_by_stem.get(&stem) {
             bucket.instabilities.push(inst);
         }
 
@@ -492,7 +328,7 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
             continue;
         }
         if let Some(samples) = decode_wav_mono(&file.bytes, &header) {
-            let frq_hint = frq_f0_by_stem.get(&stem).copied();
+            let frq_hint = index.frq_f0_by_stem.get(&stem).copied();
             if let Some(feat) = extract_audio_features(&samples, header.sample_rate as f64, frq_hint)
             {
                 if feat.estimated_f0 > 40.0 && feat.estimated_f0 < 1600.0 {
@@ -509,290 +345,95 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
         }
     }
 
+    BucketCollectionResult {
+        buckets,
+        sampled_wav_count,
+        anomalies,
+        warnings,
+    }
+}
+
+pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
+    let mut index = collect_pack_index(input);
+
+    let collected = {
+        let ctx = BankContext {
+            bank_roots: &index.bank_roots,
+            main_bank_dir: index.main_bank_dir.as_deref(),
+            subbank_labels: &index.subbank_labels,
+            prefix_rules: &index.prefix_rules,
+            root_folder_name: index.root_folder_name.as_deref(),
+        };
+        collect_emotion_buckets(input, &index, &ctx)
+    };
+    index.anomalies.extend(collected.anomalies);
+    index.warnings.extend(collected.warnings);
+    let buckets = collected.buckets;
+    let sampled_wav_count = collected.sampled_wav_count;
+
+    let resolved_name = index
+        .singer_name
+        .or(index.root_folder_name)
+        .unwrap_or_else(|| "Unnamed Singer".to_string());
+
+    let summary = Some(AnalysisSummary {
+        total_wav_count: index.total_wav_count,
+        sampled_wav_count,
+        total_frq_count: index.total_frq_count,
+        total_oto_entries: index.oto_entries.len(),
+        encoding_fallbacks: index.encoding_fallbacks,
+    });
+
     if buckets.is_empty() {
-        warnings.push("解析対象のWAV / oto.ini が見つかりませんでした".to_string());
+        index
+            .warnings
+            .push("解析対象のWAV / oto.ini が見つかりませんでした".to_string());
         let default_bipolar = BipolarBars::default();
         let default_radar = RadarMetrics::default();
         return AnalysisOutput {
-            singer_name: singer_name
-                .or(root_folder_name)
-                .unwrap_or_else(|| "Unnamed Singer".to_string()),
+            singer_name: resolved_name,
             emotions: Vec::new(),
             classification: classify_voice(&default_bipolar, &default_radar),
-            anomalies,
-            warnings,
-            main_image_path,
-            summary: Some(AnalysisSummary {
-                total_wav_count,
-                sampled_wav_count,
-                total_frq_count,
-                total_oto_entries: oto_entries.len(),
-                encoding_fallbacks,
-            }),
+            anomalies: index.anomalies,
+            warnings: index.warnings,
+            main_image_path: index.main_image_path,
+            summary,
         };
     }
 
-    // 表情ごとの bipolar と radar を計算
-    let mut temp_emotions: Vec<(String, f64, f64, f64, usize, BipolarBars, RadarMetrics)> =
-        Vec::new();
+    // prefix.map 由来の音階レンジも補強
+    let prefix_midis: Vec<f64> = index
+        .prefix_rules
+        .iter()
+        .filter_map(|r| parse_note_name(&r.note))
+        .collect();
 
-    for (name, mut bucket) in buckets {
-        // 外れ値（オクターブ飛び.frqやファイル名誤検出）をそのまま端値にしないようパーセンタイルで範囲推定
-        let mut midi_pool: Vec<f64> = bucket
-            .midi_values
-            .into_iter()
-            .filter(|m| m.is_finite() && (40.0..=90.0).contains(m))
-            .collect();
-        if midi_pool.is_empty() && !prefix_midis.is_empty() {
-            midi_pool = prefix_midis.clone();
-        }
-        let (min_midi, max_midi, med_midi) = if !midi_pool.is_empty() {
-            midi_pool.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let n = midi_pool.len();
-            let (min_v, max_v) = if n >= 10 {
-                // P8〜P92 で外れ値に強く、収録音域の実態に沿ったレンジを返す
-                let lo_idx = ((n as f64 - 1.0) * 0.08).round() as usize;
-                let hi_idx = ((n as f64 - 1.0) * 0.92).round() as usize;
-                (midi_pool[lo_idx.min(n - 1)], midi_pool[hi_idx.min(n - 1)])
-            } else {
-                (midi_pool[0], midi_pool[n - 1])
-            };
-            let med_v = median(&mut midi_pool);
-            (min_v, max_v, med_v)
-        } else {
-            (55.0, 74.0, 64.0)
-        };
-
-        let median_hz = if !bucket.hz_values.is_empty() {
-            median(&mut bucket.hz_values)
-        } else {
-            midi_to_hz(med_midi)
-        };
-
-        let (pitch_band, texture, clarity, brightness, attack, power, crispness, focus) = if !bucket.features.is_empty() {
-            let fn_cnt = bucket.features.len() as f64;
-            let avg_hnr = bucket.features.iter().map(|f| f.hnr_approx).sum::<f64>() / fn_cnt;
-            let avg_cent = bucket
-                .features
-                .iter()
-                .map(|f| f.spectral_centroid_hz)
-                .sum::<f64>()
-                / fn_cnt;
-            let avg_attack = bucket.features.iter().map(|f| f.attack_slope).sum::<f64>() / fn_cnt;
-            let avg_tilt = bucket
-                .features
-                .iter()
-                .map(|f| f.spectral_tilt_db)
-                .sum::<f64>()
-                / fn_cnt;
-
-            // 外れ値WAV1本で結果が潰れないよう、各特徴量は中央値ベースで算出する
-            let mut rms_vals: Vec<f64> = bucket.features.iter().map(|f| f.rms_mean).collect();
-            let mut peak_vals: Vec<f64> = bucket.features.iter().map(|f| f.rms_peak).collect();
-            let mut hh_vals: Vec<f64> = bucket
-                .features
-                .iter()
-                .map(|f| f.high_harmonic_ratio)
-                .collect();
-            let mut tilt_vals: Vec<f64> = bucket
-                .features
-                .iter()
-                .map(|f| f.spectral_tilt_db)
-                .collect();
-            let mut hnr_vals: Vec<f64> = bucket.features.iter().map(|f| f.hnr_approx).collect();
-            let mut h1h2_vals: Vec<f64> = bucket.features.iter().map(|f| f.h1_h2_db).collect();
-            let mut sfm_vals: Vec<f64> = bucket
-                .features
-                .iter()
-                .map(|f| f.spectral_flatness)
-                .collect();
-            let mut period_vals: Vec<f64> =
-                bucket.features.iter().map(|f| f.periodicity).collect();
-            let mut body_vals: Vec<f64> =
-                bucket.features.iter().map(|f| f.body_ratio_db).collect();
-            let med_rms = median(&mut rms_vals);
-            let med_peak = median(&mut peak_vals);
-            let med_hh = median(&mut hh_vals);
-            let med_tilt = median(&mut tilt_vals);
-            let med_hnr = median(&mut hnr_vals);
-            let med_h1h2 = median(&mut h1h2_vals);
-            let med_sfm = median(&mut sfm_vals);
-            let med_period = median(&mut period_vals);
-            let med_body = median(&mut body_vals);
-
-            // 0) 声の厚み (pitch_bandスロット): 収録音階(F0)の帯域跨ぎを避け、
-            //    低次倍音(H2-H3)に対する中高域倍音(H4-H8)のF0相対比から声質の重さ・軽さを算出する
-            let p_band = ((med_body + 12.0) / 12.0).clamp(-1.0, 1.0);
-
-            // 1) 息 / 芯 (texture): H1-H2（基音過多＝息、第2倍音優位＝芯）+ スペクトル傾斜 + 周期性
-            //    H1-H2: +10dB -> -1.0 (息/エアリー), -6dB -> +1.0 (芯/ソリッド)
-            let h1h2_core = ((2.0 - med_h1h2) / 10.0).clamp(-1.0, 1.0);
-            let tilt_core = ((med_tilt + 14.0) / 12.0).clamp(-1.0, 1.0);
-            let period_core = ((med_period - 0.58) / 0.30).clamp(-1.0, 1.0);
-            let tex = (h1h2_core * 0.50 + tilt_core * 0.25 + period_core * 0.25).clamp(-1.0, 1.0);
-
-            // 2) ハスキー / クリア (clarity): 狭帯域HNR + スペクトル平坦度(SFM)
-            //    実測中央（HNR≈0.54, SFM≈0.032）を0基準に置き、上位層の張り付き(+0.60団子)を解消する
-            let hnr_clr = ((med_hnr - 0.54) / 0.28).clamp(-1.0, 1.0);
-            let sfm_clr = (1.0 - (med_sfm / 0.064).clamp(0.0, 1.0) * 2.0).clamp(-1.0, 1.0);
-            let clr = (hnr_clr * 0.55 + sfm_clr * 0.45).clamp(-1.0, 1.0);
-
-            // 3) 明暗 (brightness): 振幅(m)重みの500-4500Hz重心(中央1600Hz)と広め幅のtiltで
-            //    素直な声質は中央付近、低重心(男声等)はダーク側、エッジ強めはブライト側に自然分布させる
-            let cent_norm = ((avg_cent - 1600.0) / 400.0).clamp(-1.0, 1.0);
-            let tilt_norm = ((avg_tilt + 15.0) / 14.0).clamp(-1.0, 1.0);
-            let bri = (cent_norm * 0.72 + tilt_norm * 0.28).clamp(-1.0, 1.0);
-
-            // レーダーの「キレ」計算も振幅重み重心ベースの明暗スケールに揃える
-            let bri_for_radar = bri;
-
-            // レーダー新基準: 絶対音量(dB)・音階数・表情数・.frq異常ペナルティに依存しない声質5軸
-            // - ハリ (power): 芯(H1-H2) + 高域倍音密度 + 高域傾斜 + 相対ダイナミクス(peak/rms)
-            //   実音源の分布が0.20〜0.95に自然に広がり、張りの強い代表音源が0.70前後〜上位が0.85+に届くよう写像する
-            let core_norm = ((h1h2_core + 1.0) * 0.5).clamp(0.0, 1.0);
-            let hh_norm = (med_hh * 1.65).clamp(0.0, 1.0);
-            let tilt_pwr = ((med_tilt + 18.0) / 16.0).clamp(0.0, 1.0);
-            let crest_ratio = (med_peak / med_rms.max(1e-5)).clamp(1.0, 6.0);
-            let dyn_norm = ((crest_ratio - 1.0) / 3.0).clamp(0.0, 1.0);
-            let raw_pwr = (core_norm * 0.34 + hh_norm * 0.26 + tilt_pwr * 0.25 + dyn_norm * 0.15)
-                .clamp(0.0, 1.0);
-            let pwr = raw_pwr.powf(0.42).clamp(0.18, 0.96);
-
-            // - キレ (expression_spanスロット): ハリ(芯・張り) + 声の抜け(brightness) + 高域倍音 + 局所立ち上がり
-            //   代表的なキレ系音源が0.72〜0.80付近に立ち、さらに鋭い音源にも0.85〜0.96の伸びしろを残す
-            let atk_norm = ((avg_attack + 1.0) * 0.5).clamp(0.0, 1.0);
-            let bri_norm = ((bri_for_radar + 1.0) * 0.5).clamp(0.0, 1.0);
-            let raw_crp = (pwr * 0.45 + bri_norm * 0.35 + hh_norm * 0.12 + atk_norm * 0.08)
-                .clamp(0.0, 1.0);
-            let crp = ((raw_crp - 0.14) / 0.60).clamp(0.18, 0.96);
-
-            // - 安定 (low_range_fitスロット): 周期性 + 調波性（.frq有無で不公平にしない）
-            let period_stab = ((med_period - 0.30) / 0.58).clamp(0.0, 1.0);
-            let hnr_stab = ((avg_hnr - 0.18) / 0.62).clamp(0.0, 1.0);
-            let foc = (period_stab * 0.60 + hnr_stab * 0.40).clamp(0.0, 1.0);
-
-            (p_band, tex, clr, bri, avg_attack.clamp(-1.0, 1.0), pwr, crp, foc)
-        } else {
-            (0.0, 0.0, 0.0, 0.0, 0.0, 0.50, 0.50, 0.50)
-        };
-
-        let bipolar = BipolarBars {
-            pitch_band: round3(pitch_band),
-            texture: round3(texture),
-            clarity: round3(clarity),
-            brightness: round3(brightness),
-            attack: round3(attack),
-        };
-
-        // - 澄み (high_range_fitスロット): clarity [-1, 1] -> [0, 1] 相当
-        let clarity_radar = ((clarity + 1.0) * 0.5).clamp(0.0, 1.0);
-
-        // - 個性 (quirk): バイポーラ5軸の「中央(0)」からの距離 + 一点突破の最大軸振れ幅
-        let axes = [
-            bipolar.pitch_band.abs(),
-            bipolar.texture.abs(),
-            bipolar.clarity.abs(),
-            bipolar.brightness.abs(),
-            bipolar.attack.abs(),
-        ];
-        let dist_from_center = axes.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let max_axis = axes.iter().cloned().fold(0.0_f64, f64::max);
-        let uniqueness = ((dist_from_center / 1.95).clamp(0.0, 1.0) * 0.60
-            + (max_axis * 0.85).clamp(0.0, 1.0) * 0.40)
-            .clamp(0.15, 0.96);
-
-        let radar = RadarMetrics {
-            power: round3(power),
-            quirk: round3(uniqueness),
-            high_range_fit: round3(clarity_radar),
-            low_range_fit: round3(focus),
-            expression_span: round3(crispness),
-        };
-
-        let entry_count = if bucket.entry_count > 0 {
-            bucket.entry_count
-        } else {
-            bucket.sampled_wavs.max(1)
-        };
-
-        temp_emotions.push((name, min_midi, max_midi, median_hz, entry_count, bipolar, radar));
-    }
-
-    let emotions: Vec<EmotionSummary> = temp_emotions
+    let emotions: Vec<EmotionSummary> = buckets
         .into_iter()
-        .map(|(name, min_midi, max_midi, median_hz, entry_count, bipolar, radar)| {
-            let recommended_range = Some(format!(
-                "{} – {}",
-                midi_to_note_name(min_midi),
-                midi_to_note_name(max_midi)
-            ));
-            EmotionSummary {
-                name,
-                min_midi: round1(min_midi),
-                max_midi: round1(max_midi),
-                median_hz: round1(median_hz),
-                entry_count,
-                bipolar,
-                radar,
-                recommended_range,
-            }
-        })
+        .map(|(name, bucket)| summarize_emotion(name, bucket, &prefix_midis))
         .collect();
 
     // 選択表情があればそのスコアを、なければ全表情平均で分類
-    let base_bipolar = input
+    let selected = input
         .selected_emotion
         .as_deref()
-        .and_then(|sel| emotions.iter().find(|e| e.name == sel))
-        .map(|e| e.bipolar)
-        .unwrap_or_else(|| {
-            let list: Vec<BipolarBars> = emotions.iter().map(|e| e.bipolar).collect();
-            average_bipolar(&list)
-        });
-
-    let base_radar = if let Some(sel) = input.selected_emotion.as_deref() {
-        emotions
-            .iter()
-            .find(|e| e.name == sel)
-            .map(|e| e.radar)
-            .unwrap_or_default()
+        .and_then(|sel| emotions.iter().find(|e| e.name == sel));
+    let (base_bipolar, base_radar) = if let Some(emo) = selected {
+        (emo.bipolar, emo.radar)
     } else {
-        let n = emotions.len() as f64;
-        RadarMetrics {
-            power: round3(emotions.iter().map(|e| e.radar.power).sum::<f64>() / n),
-            quirk: round3(emotions.iter().map(|e| e.radar.quirk).sum::<f64>() / n),
-            high_range_fit: round3(
-                emotions.iter().map(|e| e.radar.high_range_fit).sum::<f64>() / n,
-            ),
-            low_range_fit: round3(
-                emotions.iter().map(|e| e.radar.low_range_fit).sum::<f64>() / n,
-            ),
-            expression_span: round3(
-                emotions.iter().map(|e| e.radar.expression_span).sum::<f64>() / n,
-            ),
-        }
+        let bipolars: Vec<BipolarBars> = emotions.iter().map(|e| e.bipolar).collect();
+        let radars: Vec<RadarMetrics> = emotions.iter().map(|e| e.radar).collect();
+        (average_bipolar(&bipolars), average_radar(&radars))
     };
-
-    let classification = classify_voice(&base_bipolar, &base_radar);
-
-    let resolved_name = singer_name
-        .or(root_folder_name)
-        .unwrap_or_else(|| "Unnamed Singer".to_string());
 
     AnalysisOutput {
         singer_name: resolved_name,
         emotions,
-        classification,
-        anomalies,
-        warnings,
-        main_image_path,
-        summary: Some(AnalysisSummary {
-            total_wav_count,
-            sampled_wav_count,
-            total_frq_count,
-            total_oto_entries: oto_entries.len(),
-            encoding_fallbacks,
-        }),
+        classification: classify_voice(&base_bipolar, &base_radar),
+        anomalies: index.anomalies,
+        warnings: index.warnings,
+        main_image_path: index.main_image_path,
+        summary,
     }
 }
 

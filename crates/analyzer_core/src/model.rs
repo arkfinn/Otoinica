@@ -1,4 +1,8 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_SAMPLE_LIMIT: usize = 3;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,7 +24,7 @@ pub struct AnalysisInput {
 }
 
 fn default_sample_limit() -> usize {
-    3
+    DEFAULT_SAMPLE_LIMIT
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -89,6 +93,12 @@ impl GroupCode {
     }
 }
 
+impl fmt::Display for GroupCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypeCode {
     pub group: GroupCode,
@@ -97,7 +107,13 @@ pub struct TypeCode {
 
 impl TypeCode {
     pub fn format_code(self) -> String {
-        format!("{}{}", self.group.as_str(), self.style)
+        self.to_string()
+    }
+}
+
+impl fmt::Display for TypeCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", self.group, self.style)
     }
 }
 
