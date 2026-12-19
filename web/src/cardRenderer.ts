@@ -437,8 +437,8 @@ export function renderCardSvg(opts: CardRenderOptions): string {
   const barX = isPortrait ? 668 : 630;
   const barW = isPortrait ? 472 : 490;
   const barCenter = barX + barW / 2;
-  const barStartY = 202;
-  const barGap = 62;
+  const barStartY = 214;
+  const barGap = 58;
 
   const bipolarSvgs = bipolarSpecs
     .map((spec, idx) => {
@@ -484,7 +484,7 @@ export function renderCardSvg(opts: CardRenderOptions): string {
     .join("");
 
   // 音域レンジバー (C3=48 .. C6=84)
-  const rngY = 522;
+  const rngY = 526;
   const rngMinMidi = 48;
   const rngMaxMidi = 84;
   const toRngX = (m: number) =>
