@@ -1,6 +1,21 @@
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 pub use crate::wav::decode_wav_mono;
+
+const N_FFT: usize = 2048;
+
+fn hann_window_2048() -> &'static [f64; N_FFT] {
+    static HANN: OnceLock<[f64; N_FFT]> = OnceLock::new();
+    HANN.get_or_init(|| {
+        let mut w = [0.0_f64; N_FFT];
+        let denom = (N_FFT - 1) as f64;
+        for (i, slot) in w.iter_mut().enumerate() {
+            *slot = 0.5 * (1.0 - (2.0 * PI * i as f64 / denom).cos());
+        }
+        w
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct AudioFeatures {
@@ -75,24 +90,85 @@ fn estimate_f0_autocorr(frame: &[f64], sample_rate: f64) -> (f64, f64) {
     if min_lag >= max_lag {
         return (0.0, 0.0);
     }
-    let mut best_lag = 0usize;
-    let mut best_corr = 0.0_f64;
     let energy: f64 = frame.iter().map(|s| s * s).sum();
     if energy < 1e-8 {
         return (0.0, 0.0);
     }
-    for lag in min_lag..=max_lag {
-        let mut corr = 0.0_f64;
-        let count = frame.len() - lag;
-        for i in 0..count {
-            corr += frame[i] * frame[i + lag];
+
+    // 4x サブサンプリングで粗探索してから近傍のみフルレート精査し、
+    // O(N^2) の計算量を約1/16に削減しつつ同等の精度を保つ。
+    let (best_lag, best_corr) = if frame.len() >= 512 && (max_lag - min_lag) >= 32 {
+        const DECIM: usize = 4;
+        let ds_len = frame.len() / DECIM;
+        let mut ds = [0.0_f64; 512];
+        let usable = ds_len.min(ds.len());
+        let mut ds_energy = 0.0_f64;
+        for (i, slot) in ds.iter_mut().take(usable).enumerate() {
+            let v = frame[i * DECIM];
+            *slot = v;
+            ds_energy += v * v;
         }
-        let norm_corr = corr / energy;
-        if norm_corr > best_corr {
-            best_corr = norm_corr;
-            best_lag = lag;
+
+        let ds_min = (min_lag / DECIM).max(2);
+        let ds_max = (max_lag / DECIM).min(usable.saturating_sub(1));
+        let mut coarse_lag = 0usize;
+        let mut coarse_corr = 0.0_f64;
+        if ds_energy > 1e-9 && ds_min < ds_max {
+            for lag in ds_min..=ds_max {
+                let mut corr = 0.0_f64;
+                let count = usable - lag;
+                for i in 0..count {
+                    corr += ds[i] * ds[i + lag];
+                }
+                let norm_corr = corr / ds_energy;
+                if norm_corr > coarse_corr {
+                    coarse_corr = norm_corr;
+                    coarse_lag = lag;
+                }
+            }
         }
-    }
+
+        if coarse_lag == 0 {
+            (0usize, coarse_corr)
+        } else {
+            let center = coarse_lag * DECIM;
+            let refine_start = center.saturating_sub(DECIM + 2).max(min_lag);
+            let refine_end = center.saturating_add(DECIM + 2).min(max_lag);
+
+            let mut best_lag = 0usize;
+            let mut best_corr = 0.0_f64;
+            for lag in refine_start..=refine_end {
+                let mut corr = 0.0_f64;
+                let count = frame.len() - lag;
+                for i in 0..count {
+                    corr += frame[i] * frame[i + lag];
+                }
+                let norm_corr = corr / energy;
+                if norm_corr > best_corr {
+                    best_corr = norm_corr;
+                    best_lag = lag;
+                }
+            }
+            (best_lag, best_corr)
+        }
+    } else {
+        let mut best_lag = 0usize;
+        let mut best_corr = 0.0_f64;
+        for lag in min_lag..=max_lag {
+            let mut corr = 0.0_f64;
+            let count = frame.len() - lag;
+            for i in 0..count {
+                corr += frame[i] * frame[i + lag];
+            }
+            let norm_corr = corr / energy;
+            if norm_corr > best_corr {
+                best_corr = norm_corr;
+                best_lag = lag;
+            }
+        }
+        (best_lag, best_corr)
+    };
+
     if best_lag > 0 && best_corr > 0.25 {
         (sample_rate / best_lag as f64, best_corr.clamp(0.0, 1.0))
     } else {
@@ -196,9 +272,7 @@ fn compute_average_spectrum(
     n_fft: usize,
 ) -> SpectrumSummary {
     let hop = 512usize;
-    let hann: Vec<f64> = (0..n_fft)
-        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f64 / (n_fft - 1) as f64).cos()))
-        .collect();
+    let hann = hann_window_2048();
 
     let active_threshold = rms_peak * 0.25;
     let half_bins = n_fft / 2;
@@ -438,7 +512,7 @@ pub fn extract_audio_features(
     if samples.len() < 256 || sample_rate <= 0.0 {
         return None;
     }
-    let n_fft = 2048usize;
+    let n_fft = N_FFT;
 
     let env_stats = compute_rms_envelope(samples, sample_rate)?;
     let attack_slope = compute_attack_slope(

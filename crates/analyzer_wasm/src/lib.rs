@@ -1,4 +1,5 @@
-use analyzer_core::model::{AnalysisInput, FileEntryInput, DEFAULT_SAMPLE_LIMIT};
+use analyzer_core::model::{AnalysisInput, DEFAULT_SAMPLE_LIMIT};
+use analyzer_core::FileEntryRef;
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 
@@ -50,23 +51,22 @@ pub fn analyze_voice_pack_bin(meta_json: &str, flat_bytes: &[u8]) -> Result<Stri
         .map_err(|e| to_js_err("メタJSONのパースに失敗しました", e))?;
 
     let mut files = Vec::with_capacity(meta.files.len());
-    for span in meta.files {
+    for span in &meta.files {
         let end = span.offset.saturating_add(span.length);
         if end > flat_bytes.len() {
             return Err(to_js_err("ファイル境界が範囲外です", &span.path));
         }
-        files.push(FileEntryInput {
-            path: span.path,
-            bytes: flat_bytes[span.offset..end].to_vec(),
+        files.push(FileEntryRef {
+            path: span.path.as_str(),
+            bytes: &flat_bytes[span.offset..end],
             header_only: span.header_only,
         });
     }
 
-    let input = AnalysisInput {
-        files,
-        selected_emotion: meta.selected_emotion,
-        wav_sample_limit_per_emotion: meta.wav_sample_limit_per_emotion,
-    };
-    let output = analyzer_core::analyze_voice_pack(&input);
+    let output = analyzer_core::analyze_voice_pack_refs(
+        &files,
+        meta.selected_emotion.as_deref(),
+        meta.wav_sample_limit_per_emotion,
+    );
     serialize_output(&output)
 }

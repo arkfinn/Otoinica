@@ -44,6 +44,16 @@ pub struct OtoEntry {
 }
 
 pub fn normalize_rel_path(path: &str) -> String {
+    if !path.contains('\\')
+        && !path.contains("//")
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+        && !path.starts_with("./")
+        && !path.contains("/./")
+        && !path.ends_with("/.")
+    {
+        return path.to_string();
+    }
     let replaced = path.replace('\\', "/");
     let mut parts = Vec::new();
     for part in replaced.split('/') {
@@ -88,8 +98,8 @@ pub fn parse_oto_ini(oto_path: &str, text: &str) -> (Vec<OtoEntry>, Vec<AnomalyI
         if wav_filename.is_empty() {
             continue;
         }
-        let cols: Vec<&str> = rest.split(',').collect();
-        let raw_alias = cols.first().map(|s| s.trim()).unwrap_or("");
+        let mut cols = rest.split(',');
+        let raw_alias = cols.next().map(|s| s.trim()).unwrap_or("");
         let alias = if raw_alias.is_empty() {
             wav_filename
                 .rsplit_once('.')
@@ -98,11 +108,16 @@ pub fn parse_oto_ini(oto_path: &str, text: &str) -> (Vec<OtoEntry>, Vec<AnomalyI
         } else {
             raw_alias.to_string()
         };
-        let parse_num = |idx: usize| -> f64 {
-            cols.get(idx)
+        let mut next_num = || -> f64 {
+            cols.next()
                 .and_then(|s| s.trim().parse::<f64>().ok())
                 .unwrap_or(0.0)
         };
+        let offset = next_num();
+        let consonant = next_num();
+        let cutoff = next_num();
+        let preutterance = next_num();
+        let overlap = next_num();
 
         let resolved_wav_key = join_path(&dir, &wav_filename).to_lowercase();
 
@@ -123,11 +138,11 @@ pub fn parse_oto_ini(oto_path: &str, text: &str) -> (Vec<OtoEntry>, Vec<AnomalyI
             wav_filename,
             resolved_wav_key,
             alias,
-            offset: parse_num(1),
-            consonant: parse_num(2),
-            cutoff: parse_num(3),
-            preutterance: parse_num(4),
-            overlap: parse_num(5),
+            offset,
+            consonant,
+            cutoff,
+            preutterance,
+            overlap,
         });
     }
 

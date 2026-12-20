@@ -27,14 +27,6 @@ use parser::{
 use pitch::{extract_note_from_text, hz_to_midi, midi_to_note_name, parse_note_name};
 use wav::{decode_wav_mono, parse_wav_header, validate_wav_header};
 
-fn stem_key(path: &str) -> String {
-    let normalized = normalize_rel_path(path).to_lowercase();
-    normalized
-        .rsplit_once('.')
-        .map(|(stem, _)| stem.to_string())
-        .unwrap_or(normalized)
-}
-
 fn frq_to_wav_stem_key(frq_path: &str) -> String {
     let lower = normalize_rel_path(frq_path).to_lowercase();
     if let Some(stripped) = lower.strip_suffix("_wav.frq") {
@@ -47,6 +39,20 @@ fn frq_to_wav_stem_key(frq_path: &str) -> String {
         return stripped.to_string();
     }
     lower
+}
+
+/// バイト列を借用したゼロコピー解析入力（Wasmからの大量ファイル渡し向け）。
+#[derive(Debug, Clone, Copy)]
+pub struct FileEntryRef<'a> {
+    pub path: &'a str,
+    pub bytes: &'a [u8],
+    pub header_only: bool,
+}
+
+struct WavFileEntry {
+    file_idx: usize,
+    norm_path: String,
+    lower: String,
 }
 
 struct PackIndex {
@@ -65,6 +71,7 @@ struct PackIndex {
     frq_instability_by_stem: HashMap<String, f64>,
     total_frq_count: usize,
     total_wav_count: usize,
+    wav_files: Vec<WavFileEntry>,
 }
 
 fn register_bank_root<'a>(
@@ -82,7 +89,7 @@ fn register_bank_root<'a>(
 }
 
 /// Phase 1: メタデータ・設定・.frq・WAV存在一覧を収集する。
-fn collect_pack_index(input: &AnalysisInput) -> PackIndex {
+fn collect_pack_index(files: &[FileEntryRef<'_>]) -> PackIndex {
     let mut anomalies: Vec<AnomalyItem> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut encoding_fallbacks: Vec<String> = Vec::new();
@@ -91,10 +98,9 @@ fn collect_pack_index(input: &AnalysisInput) -> PackIndex {
     let mut subbank_labels: Vec<String> = Vec::new();
     let mut bank_roots_map: BTreeMap<String, BankRoot> = BTreeMap::new();
 
-    let root_folder_name: Option<String> = input
-        .files
+    let root_folder_name: Option<String> = files
         .first()
-        .map(|f| normalize_rel_path(&f.path))
+        .map(|f| normalize_rel_path(f.path))
         .and_then(|p| p.split('/').next().map(|s| s.to_string()))
         .filter(|s| !s.contains('.'));
 
@@ -103,14 +109,15 @@ fn collect_pack_index(input: &AnalysisInput) -> PackIndex {
     let mut frq_instability_by_stem: HashMap<String, f64> = HashMap::new();
     let mut total_frq_count = 0usize;
     let mut total_wav_count = 0usize;
+    let mut wav_files: Vec<WavFileEntry> = Vec::new();
 
-    for file in &input.files {
-        let norm_path = normalize_rel_path(&file.path);
+    for (file_idx, file) in files.iter().enumerate() {
+        let norm_path = normalize_rel_path(file.path);
         let lower = norm_path.to_lowercase();
         let file_name = lower.rsplit('/').next().unwrap_or(&lower);
 
         if file_name == "character.yaml" || file_name == "character.yml" {
-            let dec = decode_text_auto(&file.bytes);
+            let dec = decode_text_auto(file.bytes);
             if dec.used_shift_jis {
                 encoding_fallbacks.push(norm_path.clone());
             }
@@ -129,7 +136,7 @@ fn collect_pack_index(input: &AnalysisInput) -> PackIndex {
                 }
             }
         } else if file_name == "character.txt" {
-            let dec = decode_text_auto(&file.bytes);
+            let dec = decode_text_auto(file.bytes);
             if dec.used_shift_jis {
                 encoding_fallbacks.push(norm_path.clone());
             }
@@ -145,13 +152,13 @@ fn collect_pack_index(input: &AnalysisInput) -> PackIndex {
                 }
             }
         } else if file_name == "prefix.map" {
-            let dec = decode_text_auto(&file.bytes);
+            let dec = decode_text_auto(file.bytes);
             if dec.used_shift_jis {
                 encoding_fallbacks.push(norm_path.clone());
             }
             prefix_rules.extend(parse_prefix_map(&dec.text));
         } else if file_name == "oto.ini" {
-            let dec = decode_text_auto(&file.bytes);
+            let dec = decode_text_auto(file.bytes);
             if dec.used_shift_jis {
                 encoding_fallbacks.push(norm_path.clone());
             }
@@ -160,7 +167,7 @@ fn collect_pack_index(input: &AnalysisInput) -> PackIndex {
             anomalies.append(&mut oto_anomalies);
         } else if lower.ends_with(".frq") {
             total_frq_count += 1;
-            match parse_frq(&file.bytes) {
+            match parse_frq(file.bytes) {
                 Ok(frq) => {
                     let res = analyze_frq(&norm_path, &frq);
                     let key = frq_to_wav_stem_key(&norm_path);
@@ -176,7 +183,12 @@ fn collect_pack_index(input: &AnalysisInput) -> PackIndex {
             }
         } else if lower.ends_with(".wav") {
             total_wav_count += 1;
-            existing_wav_keys.insert(lower);
+            existing_wav_keys.insert(lower.clone());
+            wav_files.push(WavFileEntry {
+                file_idx,
+                norm_path,
+                lower,
+            });
         }
     }
 
@@ -216,6 +228,7 @@ fn collect_pack_index(input: &AnalysisInput) -> PackIndex {
         frq_instability_by_stem,
         total_frq_count,
         total_wav_count,
+        wav_files,
     }
 }
 
@@ -228,22 +241,23 @@ struct BucketCollectionResult {
 
 /// Phase 2: oto.ini エントリ集約・WAVヘッダ検証・抜粋WAVのDSP特徴量抽出。
 fn collect_emotion_buckets(
-    input: &AnalysisInput,
+    files: &[FileEntryRef<'_>],
+    wav_sample_limit_per_emotion: usize,
     index: &PackIndex,
     ctx: &BankContext<'_>,
 ) -> BucketCollectionResult {
     // oto.ini が存在する音源パックでは、oto.ini に登録されたWAVのみを解析対象として
     // カラオケ・インスト・サンプルソング等の同梱資料WAVによる音域・声質の汚染を防ぐ
-    let referenced_wav_keys: HashSet<String> = index
+    let referenced_wav_keys: HashSet<&str> = index
         .oto_entries
         .iter()
-        .map(|e| e.resolved_wav_key.clone())
+        .map(|e| e.resolved_wav_key.as_str())
         .collect();
 
     let mut buckets: BTreeMap<String, EmotionBucket> = BTreeMap::new();
     let mut anomalies: Vec<AnomalyItem> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
-    let sample_limit = input.wav_sample_limit_per_emotion.max(1);
+    let sample_limit = wav_sample_limit_per_emotion.max(1);
     let mut sampled_wav_count = 0usize;
 
     // oto.ini エントリからの音階・件数情報（ブレス専用フォルダは表情バケットを作らない）
@@ -263,42 +277,43 @@ fn collect_emotion_buckets(
     }
 
     // 全WAVのヘッダ検証 & 抜粋WAVのDSP特徴量抽出
-    for file in &input.files {
-        let norm_path = normalize_rel_path(&file.path);
-        let lower = norm_path.to_lowercase();
-        if !lower.ends_with(".wav") {
+    for wav_entry in &index.wav_files {
+        let file = &files[wav_entry.file_idx];
+        let norm_path = &wav_entry.norm_path;
+        let lower = &wav_entry.lower;
+        if !referenced_wav_keys.is_empty() && !referenced_wav_keys.contains(lower.as_str()) {
             continue;
         }
-        if !referenced_wav_keys.is_empty() && !referenced_wav_keys.contains(&lower) {
-            continue;
-        }
-        let header = match parse_wav_header(&file.bytes) {
+        let header = match parse_wav_header(file.bytes) {
             Ok(h) => h,
             Err(err) => {
                 warnings.push(format!("{} のWAVヘッダ解析失敗: {}", norm_path, err));
                 continue;
             }
         };
-        if let Some(mismatch) = validate_wav_header(&norm_path, &header) {
+        if let Some(mismatch) = validate_wav_header(norm_path, &header) {
             anomalies.push(mismatch);
         }
 
         // ブレス・息ノイズ専用WAV/フォルダは表情バケット・DSP抜粋から除外する
-        if is_breath_wav_path(&norm_path) {
+        if is_breath_wav_path(norm_path) {
             continue;
         }
 
-        let emo = infer_emotion_name(&norm_path, ctx);
+        let emo = infer_emotion_name(norm_path, ctx);
         let bucket = buckets.entry(emo).or_default();
 
-        let stem = stem_key(&norm_path);
-        if let Some(&f0) = index.frq_f0_by_stem.get(&stem) {
+        let stem = lower
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .unwrap_or(lower.as_str());
+        if let Some(&f0) = index.frq_f0_by_stem.get(stem) {
             bucket.hz_values.push(f0);
             let midi = hz_to_midi(f0);
             if (40.0..=90.0).contains(&midi) {
                 bucket.midi_values.push(midi);
             }
-            if let Some(expected_midi) = extract_note_from_text(&norm_path) {
+            if let Some(expected_midi) = extract_note_from_text(norm_path) {
                 let diff = (midi - expected_midi).abs();
                 if diff >= 9.5 {
                     anomalies.push(AnomalyItem {
@@ -316,10 +331,10 @@ fn collect_emotion_buckets(
                     });
                 }
             }
-        } else if let Some(midi) = extract_note_from_text(&norm_path) {
+        } else if let Some(midi) = extract_note_from_text(norm_path) {
             bucket.midi_values.push(midi);
         }
-        if let Some(&inst) = index.frq_instability_by_stem.get(&stem) {
+        if let Some(&inst) = index.frq_instability_by_stem.get(stem) {
             bucket.instabilities.push(inst);
         }
 
@@ -327,8 +342,8 @@ fn collect_emotion_buckets(
         if file.header_only || bucket.sampled_wavs >= sample_limit.saturating_mul(8).max(24) {
             continue;
         }
-        if let Some(samples) = decode_wav_mono(&file.bytes, &header) {
-            let frq_hint = index.frq_f0_by_stem.get(&stem).copied();
+        if let Some(samples) = decode_wav_mono(file.bytes, &header) {
+            let frq_hint = index.frq_f0_by_stem.get(stem).copied();
             if let Some(feat) = extract_audio_features(&samples, header.sample_rate as f64, frq_hint)
             {
                 if feat.estimated_f0 > 40.0 && feat.estimated_f0 < 1600.0 {
@@ -354,7 +369,28 @@ fn collect_emotion_buckets(
 }
 
 pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
-    let mut index = collect_pack_index(input);
+    let refs: Vec<FileEntryRef<'_>> = input
+        .files
+        .iter()
+        .map(|f| FileEntryRef {
+            path: f.path.as_str(),
+            bytes: f.bytes.as_slice(),
+            header_only: f.header_only,
+        })
+        .collect();
+    analyze_voice_pack_refs(
+        &refs,
+        input.selected_emotion.as_deref(),
+        input.wav_sample_limit_per_emotion,
+    )
+}
+
+pub fn analyze_voice_pack_refs(
+    files: &[FileEntryRef<'_>],
+    selected_emotion: Option<&str>,
+    wav_sample_limit_per_emotion: usize,
+) -> AnalysisOutput {
+    let mut index = collect_pack_index(files);
 
     let collected = {
         let ctx = BankContext {
@@ -364,7 +400,7 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
             prefix_rules: &index.prefix_rules,
             root_folder_name: index.root_folder_name.as_deref(),
         };
-        collect_emotion_buckets(input, &index, &ctx)
+        collect_emotion_buckets(files, wav_sample_limit_per_emotion, &index, &ctx)
     };
     index.anomalies.extend(collected.anomalies);
     index.warnings.extend(collected.warnings);
@@ -414,9 +450,7 @@ pub fn analyze_voice_pack(input: &AnalysisInput) -> AnalysisOutput {
         .collect();
 
     // 選択表情があればそのスコアを、なければ全表情平均で分類
-    let selected = input
-        .selected_emotion
-        .as_deref()
+    let selected = selected_emotion
         .and_then(|sel| emotions.iter().find(|e| e.name == sel));
     let (base_bipolar, base_radar) = if let Some(emo) = selected {
         (emo.bipolar, emo.radar)

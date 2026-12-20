@@ -145,28 +145,21 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     ];
 
     const total = targets.length;
-    const chunks: Uint8Array[] = [];
+    const HEADER_SLICE_BYTES = 65536; // 64KB あれば非標準チャンク付きWAVでも十分に検証可能
+    const MAX_WAV_DSP_BYTES = 2 * 1024 * 1024; // 抜粋WAVでも最大2MBまでで安全ガード
+
+    // 全ファイルサイズを事前確定し、単一のフラットバッファへ並列直接書き込む（二重コピー排除）
+    const blobs: Blob[] = new Array(total);
     const spans: {
       path: string;
       offset: number;
       length: number;
       headerOnly: boolean;
-    }[] = [];
-
+    }[] = new Array(total);
     let offset = 0;
-    const HEADER_SLICE_BYTES = 65536; // 64KB あれば非標準チャンク付きWAVでも十分に検証可能
-    const MAX_WAV_DSP_BYTES = 2 * 1024 * 1024; // 抜粋WAVでも最大2MBまでで安全ガード
 
     for (let i = 0; i < total; i++) {
       const item = targets[i];
-      if (i % 40 === 0 || i === total - 1) {
-        post({
-          type: "progress",
-          stage: "音源ファイル読込中...",
-          current: i + 1,
-          total,
-        });
-      }
       const lower = item.path.toLowerCase();
       let blob: Blob = item.file;
       if (lower.endsWith(".wav")) {
@@ -176,25 +169,56 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           blob = item.file.slice(0, MAX_WAV_DSP_BYTES);
         }
       }
-      const ab = await blob.arrayBuffer();
-      const bytes = new Uint8Array(ab);
-      chunks.push(bytes);
-      spans.push({
+      blobs[i] = blob;
+      const len = blob.size;
+      spans[i] = {
         path: item.path,
         offset,
-        length: bytes.byteLength,
+        length: len,
         headerOnly: item.headerOnly,
-      });
-      offset += bytes.byteLength;
+      };
+      offset += len;
     }
 
-    post({ type: "progress", stage: "音響解析・構造検証中..." });
     const flatBytes = new Uint8Array(offset);
-    let writePos = 0;
-    for (const chunk of chunks) {
-      flatBytes.set(chunk, writePos);
-      writePos += chunk.byteLength;
+    const IO_CONCURRENCY = 32;
+    let nextIdx = 0;
+    let doneCount = 0;
+
+    const loadWorker = async (): Promise<void> => {
+      while (true) {
+        const i = nextIdx++;
+        if (i >= total) break;
+        const ab = await blobs[i].arrayBuffer();
+        const bytes = new Uint8Array(ab);
+        const span = spans[i];
+        // 実読込長が事前サイズと一致する前提で直接書き込み
+        if (bytes.byteLength <= span.length) {
+          flatBytes.set(bytes, span.offset);
+          span.length = bytes.byteLength;
+        } else {
+          flatBytes.set(bytes.subarray(0, span.length), span.offset);
+        }
+        doneCount++;
+        if (doneCount % 40 === 0 || doneCount === total) {
+          post({
+            type: "progress",
+            stage: "音源ファイル読込中...",
+            current: doneCount,
+            total,
+          });
+        }
+      }
+    };
+
+    const workers: Promise<void>[] = [];
+    const workerCount = Math.min(IO_CONCURRENCY, total);
+    for (let w = 0; w < workerCount; w++) {
+      workers.push(loadWorker());
     }
+    await Promise.all(workers);
+
+    post({ type: "progress", stage: "音響解析・構造検証中..." });
 
     const metaJson = JSON.stringify({
       files: spans,

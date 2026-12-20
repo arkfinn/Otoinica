@@ -63,10 +63,15 @@ async function inflateRaw(compressed: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(ab);
 }
 
-function toVirtualFile(path: string, data: Uint8Array): File {
+function toVirtualFile(path: string, data: Uint8Array, ownBuffer: boolean): File {
   const name = path.split("/").pop() ?? path;
-  const buf = new ArrayBuffer(data.byteLength);
-  new Uint8Array(buf).set(data);
+  let buf: ArrayBuffer;
+  if (ownBuffer && data.byteOffset === 0 && data.byteLength === data.buffer.byteLength) {
+    buf = data.buffer as ArrayBuffer;
+  } else {
+    buf = new ArrayBuffer(data.byteLength);
+    new Uint8Array(buf).set(data);
+  }
   const file = new File([buf], name);
   Object.defineProperty(file, "webkitRelativePath", {
     value: path,
@@ -132,38 +137,49 @@ export async function extractVoicePackZip(
     ptr += 46 + nameLen + extraLen + commentLen;
   }
 
-  const files: File[] = [];
-  for (let i = 0; i < targets.length; i++) {
-    const entry = targets[i];
-    if (onProgress && (i % 25 === 0 || i === targets.length - 1)) {
-      onProgress(i + 1, targets.length);
-    }
+  const results: (File | null)[] = new Array(targets.length).fill(null);
+  const ZIP_CONCURRENCY = 16;
+  let nextIdx = 0;
+  let doneCount = 0;
 
-    const lh = entry.localHeaderOffset;
-    if (lh + 30 > bytes.byteLength || view.getUint32(lh, true) !== LOCAL_SIG) {
-      continue;
-    }
-    const localNameLen = view.getUint16(lh + 26, true);
-    const localExtraLen = view.getUint16(lh + 28, true);
-    const dataStart = lh + 30 + localNameLen + localExtraLen;
-    const dataEnd = dataStart + entry.compressedSize;
-    if (dataEnd > bytes.byteLength) {
-      continue;
-    }
+  const extractWorker = async (): Promise<void> => {
+    while (true) {
+      const i = nextIdx++;
+      if (i >= targets.length) break;
+      const entry = targets[i];
 
-    const slice = bytes.subarray(dataStart, dataEnd);
-    let outBytes: Uint8Array;
-    if (entry.method === 0) {
-      outBytes = slice;
-    } else if (entry.method === 8) {
-      outBytes = await inflateRaw(slice);
-    } else {
-      // 未対応圧縮方式のファイルはスキップして続行
-      continue;
-    }
+      const lh = entry.localHeaderOffset;
+      if (lh + 30 <= bytes.byteLength && view.getUint32(lh, true) === LOCAL_SIG) {
+        const localNameLen = view.getUint16(lh + 26, true);
+        const localExtraLen = view.getUint16(lh + 28, true);
+        const dataStart = lh + 30 + localNameLen + localExtraLen;
+        const dataEnd = dataStart + entry.compressedSize;
+        if (dataEnd <= bytes.byteLength) {
+          const slice = bytes.subarray(dataStart, dataEnd);
+          if (entry.method === 0) {
+            results[i] = toVirtualFile(entry.path, slice, false);
+          } else if (entry.method === 8) {
+            const outBytes = await inflateRaw(slice);
+            results[i] = toVirtualFile(entry.path, outBytes, true);
+          }
+        }
+      }
 
-    files.push(toVirtualFile(entry.path, outBytes));
+      doneCount++;
+      if (onProgress && (doneCount % 25 === 0 || doneCount === targets.length)) {
+        onProgress(doneCount, targets.length);
+      }
+    }
+  };
+
+  const workers: Promise<void>[] = [];
+  const workerCount = Math.min(ZIP_CONCURRENCY, targets.length);
+  for (let w = 0; w < workerCount; w++) {
+    workers.push(extractWorker());
   }
+  await Promise.all(workers);
+
+  const files = results.filter((f): f is File => f !== null);
 
   if (files.length === 0) {
     throw new Error("ZIP 内に読み込める音源ファイル（oto.ini / .wav / .frq など）が見つかりませんでした。");

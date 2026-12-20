@@ -56,41 +56,45 @@ pub fn parse_note_name(note: &str) -> Option<f64> {
     Some(((octave + 1) * 12 + base + accidental) as f64)
 }
 
-/// 文字列（ファイル名やエイリアス）から最初に見つかった音階名を推定する。
+/// 文字列（ファイル名やエイリアス）から最初に見つかった音階名を推定する（ゼロアロケーション版）。
 pub fn extract_note_from_text(text: &str) -> Option<f64> {
-    let chars: Vec<char> = text.chars().collect();
-    for i in 0..chars.len() {
-        let ch = chars[i].to_ascii_uppercase();
-        if !matches!(ch, 'A'..='G') {
-            continue;
-        }
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    for i in 0..len {
+        let base = match bytes[i] {
+            b'C' | b'c' => 0,
+            b'D' | b'd' => 2,
+            b'E' | b'e' => 4,
+            b'F' | b'f' => 5,
+            b'G' | b'g' => 7,
+            b'A' | b'a' => 9,
+            b'B' | b'b' => 11,
+            _ => continue,
+        };
         // 直前が英字なら単語の一部なのでスキップ
-        if i > 0 && chars[i - 1].is_ascii_alphabetic() {
+        if i > 0 && bytes[i - 1].is_ascii_alphabetic() {
             continue;
         }
         let mut idx = i + 1;
-        let mut acc = "";
-        if idx < chars.len() {
-            if chars[idx] == '#' {
-                acc = "#";
+        let mut accidental = 0;
+        if idx < len {
+            if bytes[idx] == b'#' {
+                accidental = 1;
                 idx += 1;
-            } else if chars[idx] == 'b' && idx + 1 < chars.len() && chars[idx + 1].is_ascii_digit()
-            {
-                acc = "b";
+            } else if bytes[idx] == b'b' && idx + 1 < len && bytes[idx + 1].is_ascii_digit() {
+                accidental = -1;
                 idx += 1;
             }
         }
-        if idx < chars.len() && chars[idx].is_ascii_digit() {
-            let oct = chars[idx];
+        if idx < len && bytes[idx].is_ascii_digit() {
             // 後ろが数字だと別数値の可能性があるためガード
-            if idx + 1 < chars.len() && chars[idx + 1].is_ascii_digit() {
+            if idx + 1 < len && bytes[idx + 1].is_ascii_digit() {
                 continue;
             }
-            let candidate = format!("{}{}{}", ch, acc, oct);
-            if let Some(midi) = parse_note_name(&candidate) {
-                if (36.0..=96.0).contains(&midi) {
-                    return Some(midi);
-                }
+            let octave = (bytes[idx] - b'0') as i32;
+            let midi = ((octave + 1) * 12 + base + accidental) as f64;
+            if (36.0..=96.0).contains(&midi) {
+                return Some(midi);
             }
         }
     }
@@ -98,14 +102,26 @@ pub fn extract_note_from_text(text: &str) -> Option<f64> {
 }
 
 pub fn median(values: &mut [f64]) -> f64 {
-    if values.is_empty() {
+    let len = values.len();
+    if len == 0 {
         return 0.0;
     }
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mid = values.len() / 2;
-    if values.len().is_multiple_of(2) {
-        (values[mid - 1] + values[mid]) * 0.5
+    let mid = len / 2;
+    let cmp = |a: &f64, b: &f64| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+    let (_, &mut upper, _) = values.select_nth_unstable_by(mid, cmp);
+    if len % 2 == 1 {
+        upper
     } else {
-        values[mid]
+        let lower = values[..mid]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, |acc, x| {
+                if cmp(&x, &acc) == std::cmp::Ordering::Greater {
+                    x
+                } else {
+                    acc
+                }
+            });
+        (lower + upper) * 0.5
     }
 }

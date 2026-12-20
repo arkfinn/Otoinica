@@ -51,13 +51,18 @@ pub fn is_pitch_only_folder_name(name: &str) -> bool {
 }
 
 pub fn find_matching_bank_root<'a>(rel_path: &str, bank_roots: &'a [BankRoot]) -> Option<&'a BankRoot> {
-    let dir = parent_dir(rel_path);
+    let dir = match rel_path.rsplit_once('/') {
+        Some((d, _)) => d,
+        None => "",
+    };
     let mut best: Option<&BankRoot> = None;
     for root in bank_roots {
-        let matches = if root.dir.is_empty() {
+        let rdir = root.dir.as_str();
+        let matches = if rdir.is_empty() {
             true
         } else {
-            dir == root.dir || dir.starts_with(&format!("{}/", root.dir))
+            dir.starts_with(rdir)
+                && (dir.len() == rdir.len() || dir.as_bytes()[rdir.len()] == b'/')
         };
         if matches {
             match best {
@@ -88,10 +93,12 @@ pub fn infer_emotion_name(rel_path: &str, ctx: &BankContext<'_>) -> String {
     }
 
     // 2. 単一 character.yaml + subbanks のラベル一致
-    let lower = rel_path.to_lowercase();
-    for label in ctx.subbank_labels {
-        if lower.contains(&label.to_lowercase()) {
-            return label.clone();
+    if !ctx.subbank_labels.is_empty() {
+        let lower = rel_path.to_lowercase();
+        for label in ctx.subbank_labels {
+            if lower.contains(&label.to_lowercase()) {
+                return label.clone();
+            }
         }
     }
 

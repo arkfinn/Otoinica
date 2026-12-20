@@ -53,10 +53,9 @@ pub fn parse_frq(bytes: &[u8]) -> Result<FrqData, String> {
         available_frames
     };
     let mut frames = Vec::with_capacity(frame_count);
-    for i in 0..frame_count {
-        let off = i * 16;
-        let f0 = read_f64_le(body, off).unwrap_or(0.0);
-        let amp = read_f64_le(body, off + 8).unwrap_or(0.0);
+    for chunk in body[..frame_count * 16].chunks_exact(16) {
+        let f0 = f64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let amp = f64::from_le_bytes(chunk[8..16].try_into().unwrap());
         frames.push(FrqFrame {
             f0: if f0.is_finite() && f0 > 0.0 { f0 } else { 0.0 },
             amp: if amp.is_finite() && amp >= 0.0 {
@@ -92,27 +91,29 @@ fn detect_octave_anomalies(
     voiced_count: usize,
 ) -> (usize, Option<AnomalyItem>) {
     let total = frames.len();
-    let window_radius = 6usize;
+    const WINDOW_RADIUS: usize = 6;
+    const MAX_WIN: usize = WINDOW_RADIUS * 2 + 1;
     let mut octave_frames = 0usize;
     let mut run = 0usize;
     let mut max_run = 0usize;
-    let mut local_buf = Vec::with_capacity(window_radius * 2 + 1);
+    let mut local_buf = [0.0_f64; MAX_WIN];
     for i in 0..total {
         let f0 = frames[i].f0;
         if !is_voiced_f0(f0) {
             run = 0;
             continue;
         }
-        local_buf.clear();
-        let start = i.saturating_sub(window_radius);
-        let end = (i + window_radius + 1).min(total);
+        let mut count = 0usize;
+        let start = i.saturating_sub(WINDOW_RADIUS);
+        let end = (i + WINDOW_RADIUS + 1).min(total);
         for frame in &frames[start..end] {
             if is_voiced_f0(frame.f0) {
-                local_buf.push(frame.f0);
+                local_buf[count] = frame.f0;
+                count += 1;
             }
         }
-        if local_buf.len() >= 3 {
-            let local_med = median(&mut local_buf);
+        if count >= 3 {
+            let local_med = median(&mut local_buf[..count]);
             if local_med > 0.0 {
                 let ratio = f0 / local_med;
                 if !(0.54..=1.85).contains(&ratio) {
@@ -175,9 +176,10 @@ fn detect_f0_jumps(path: &str, frames: &[FrqFrame]) -> (usize, Option<AnomalyIte
 /// 振幅下位15%以下で F0 > 0 となっている無音域の誤検出比率を算出する。
 fn detect_silence_false_positives(path: &str, frames: &[FrqFrame]) -> (f64, Option<AnomalyItem>) {
     let mut amps: Vec<f64> = frames.iter().map(|f| f.amp).collect();
-    amps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let p15_idx = ((amps.len() as f64) * 0.15).floor() as usize;
-    let amp_threshold = amps[p15_idx.min(amps.len() - 1)];
+    let target = p15_idx.min(amps.len() - 1);
+    let (_, &mut amp_threshold, _) =
+        amps.select_nth_unstable_by(target, |a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let mut low_amp_total = 0usize;
     let mut low_amp_voiced = 0usize;
     for frame in frames {
