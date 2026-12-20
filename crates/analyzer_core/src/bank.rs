@@ -33,6 +33,10 @@ pub fn is_pitch_only_folder_name(name: &str) -> bool {
     if parse_note_name(s).is_some() {
         return true;
     }
+    // 「↑」「↓」「↑↑」「↓↓」のように音高矢印のみで構成されるフォルダ/サフィックスも音階扱い
+    if s.chars().all(|c| matches!(c, '↑' | '↓')) {
+        return true;
+    }
     // 「高音囁きC5」「一番低い囁きG3」のように末尾に音階名だけが付いているフォルダも音階サブフォルダ扱い
     if s.chars().count() <= 16 && extract_note_from_text(s).is_some() {
         let lower = s.to_lowercase();
@@ -153,4 +157,38 @@ pub fn is_breath_wav_path(rel_path: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pitch_arrow_only_folders_and_suffixes_are_merged() {
+        assert!(is_pitch_only_folder_name("↑"));
+        assert!(is_pitch_only_folder_name("↓"));
+        assert!(is_pitch_only_folder_name("↑↑"));
+        assert!(is_pitch_only_folder_name("↓↓"));
+        assert!(is_pitch_only_folder_name(" ↓ "));
+        assert!(!is_pitch_only_folder_name("囁き↓"));
+        assert!(!is_pitch_only_folder_name("通常"));
+
+        let rules = vec![PrefixMapRule {
+            note: "B3".to_string(),
+            prefix: String::new(),
+            suffix: "↓".to_string(),
+        }];
+        let ctx = BankContext {
+            bank_roots: &[],
+            main_bank_dir: None,
+            subbank_labels: &[],
+            prefix_rules: &rules,
+            root_folder_name: Some("りょくもSplash ver1.0"),
+        };
+
+        assert_eq!(infer_emotion_name("↓/あ↓.wav", &ctx), "通常");
+        assert_eq!(infer_emotion_name("↑/あ↑.wav", &ctx), "通常");
+        assert_eq!(infer_emotion_name("囁き/↓/あ↓.wav", &ctx), "囁き");
+        assert_eq!(infer_emotion_name("あ↓.wav", &ctx), "通常");
+    }
 }
