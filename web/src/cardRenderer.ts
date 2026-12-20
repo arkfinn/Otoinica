@@ -285,7 +285,7 @@ export function renderCardSvg(opts: CardRenderOptions): string {
   const rCx = isPortrait ? 196 : 308;
   const rCy = isPortrait ? 344 : 352;
   const rMax = isPortrait ? 100 : 134;
-  const radarLabels = ["ハリ", "澄み", "キレ", "安定", "個性"];
+  const radarLabels = ["ハリ", "澄み", "鋭さ", "安定", "個性"];
   const gridLevels = [0.25, 0.5, 0.75, 1.0];
 
   const gridSvgs = gridLevels

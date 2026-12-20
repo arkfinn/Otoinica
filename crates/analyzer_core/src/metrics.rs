@@ -105,6 +105,7 @@ struct FeatureStats {
     avg_cent: f64,
     avg_attack: f64,
     avg_tilt: f64,
+    crisp_raw: f64,
 }
 
 fn median_of(features: &[AudioFeatures], f: impl Fn(&AudioFeatures) -> f64) -> f64 {
@@ -112,8 +113,22 @@ fn median_of(features: &[AudioFeatures], f: impl Fn(&AudioFeatures) -> f64) -> f
     median(&mut vals)
 }
 
+fn sample_raw_crispness(f: &AudioFeatures) -> f64 {
+    let h1h2_core = ((2.0 - f.h1_h2_db) / 10.0).clamp(-1.0, 1.0);
+    let core_norm = ((h1h2_core + 1.0) * 0.5).clamp(0.0, 1.0);
+    let hh_norm = (f.high_harmonic_ratio * 1.65).clamp(0.0, 1.0);
+    let tilt_pwr = ((f.spectral_tilt_db + 18.0) / 16.0).clamp(0.0, 1.0);
+    let crest_ratio = (f.rms_peak / f.rms_mean.max(1e-5)).clamp(1.0, 6.0);
+    let dyn_norm = ((crest_ratio - 1.0) / 3.0).clamp(0.0, 1.0);
+    let raw_pwr = (core_norm * 0.34 + hh_norm * 0.26 + tilt_pwr * 0.25 + dyn_norm * 0.15)
+        .clamp(0.0, 1.0);
+    (tilt_pwr * 0.45 + hh_norm * 0.32 + raw_pwr * 0.18 + core_norm * 0.05).clamp(0.0, 1.0)
+}
+
 fn compute_feature_stats(features: &[AudioFeatures]) -> FeatureStats {
     let fn_cnt = features.len() as f64;
+    // P75等を混ぜると通常音源に混在する少数の強WAVで逆転するため中央値のみを使う
+    let crisp_raw = median_of(features, sample_raw_crispness);
     FeatureStats {
         med_rms: median_of(features, |f| f.rms_mean),
         med_peak: median_of(features, |f| f.rms_peak),
@@ -128,6 +143,7 @@ fn compute_feature_stats(features: &[AudioFeatures]) -> FeatureStats {
         avg_cent: features.iter().map(|f| f.spectral_centroid_hz).sum::<f64>() / fn_cnt,
         avg_attack: features.iter().map(|f| f.attack_slope).sum::<f64>() / fn_cnt,
         avg_tilt: features.iter().map(|f| f.spectral_tilt_db).sum::<f64>() / fn_cnt,
+        crisp_raw,
     }
 }
 
@@ -135,7 +151,6 @@ struct BipolarResult {
     bipolar: BipolarBars,
     h1h2_core: f64,
     raw_clarity: f64,
-    raw_brightness: f64,
 }
 
 fn compute_bipolar_bars(stats: &FeatureStats) -> BipolarResult {
@@ -173,7 +188,6 @@ fn compute_bipolar_bars(stats: &FeatureStats) -> BipolarResult {
         bipolar,
         h1h2_core,
         raw_clarity: clarity,
-        raw_brightness: brightness,
     }
 }
 
@@ -198,8 +212,6 @@ fn compute_radar_metrics(
     bipolar: &BipolarBars,
     h1h2_core: f64,
     raw_clarity: f64,
-    raw_brightness: f64,
-    raw_attack: f64,
 ) -> RadarMetrics {
     // レーダー新基準: 絶対音量(dB)・音階数・表情数・.frq異常ペナルティに依存しない声質5軸
     // - ハリ (power): 芯(H1-H2) + 高域倍音密度 + 高域傾斜 + 相対ダイナミクス(peak/rms)
@@ -212,12 +224,10 @@ fn compute_radar_metrics(
         .clamp(0.0, 1.0);
     let power = raw_pwr.powf(0.42).clamp(0.18, 0.96);
 
-    // - キレ (expression_spanスロット): ハリ(芯・張り) + 声の抜け(brightness) + 高域倍音 + 局所立ち上がり
-    let atk_norm = ((raw_attack + 1.0) * 0.5).clamp(0.0, 1.0);
-    let bri_norm = ((raw_brightness + 1.0) * 0.5).clamp(0.0, 1.0);
-    let raw_crp = (power * 0.45 + bri_norm * 0.35 + hh_norm * 0.12 + atk_norm * 0.08)
-        .clamp(0.0, 1.0);
-    let crispness = ((raw_crp - 0.14) / 0.60).clamp(0.18, 0.96);
+    // - 鋭さ/エッジ (expression_spanスロット): 高域エッジ(tilt + 高域倍音) + 素のハリ(raw_pwr) + 芯(H1-H2)
+    //   振幅重心(brightness)はささやき・明るい通常音源で誤爆しやすいため除外し、
+    //   連続音の影響を受けやすいattack_slopeも外す。
+    let crispness = stats.crisp_raw.powf(0.50).clamp(0.15, 0.96);
 
     // - 安定 (low_range_fitスロット): 周期性 + 調波性（.frq有無で不公平にしない）
     let period_stab = ((stats.med_period - 0.30) / 0.58).clamp(0.0, 1.0);
@@ -255,8 +265,6 @@ pub fn compute_voice_metrics(features: &[AudioFeatures]) -> (BipolarBars, RadarM
         &bipolar_res.bipolar,
         bipolar_res.h1h2_core,
         bipolar_res.raw_clarity,
-        bipolar_res.raw_brightness,
-        stats.avg_attack.clamp(-1.0, 1.0),
     );
     (bipolar_res.bipolar, radar)
 }

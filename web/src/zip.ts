@@ -77,7 +77,31 @@ function isBreathPath(path: string): boolean {
 }
 
 /**
+ * パス（ファイル名優先）から簡易的な音階キー（例: "A3", "C#4"）を抽出する。
+ * 同一フォルダに多音階が混在している音源でも各音域から均等にサンプリングするために使う。
+ */
+function extractNoteKey(path: string): string | null {
+  const fileName = path.split("/").pop() ?? path;
+  const re = /(?:^|[^A-Za-z])([A-Ga-g])([#b]?)([0-8])(?![0-9])/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(fileName)) !== null) {
+    const base = match[1].toUpperCase();
+    const acc = match[2];
+    const octave = match[3];
+    const midi =
+      (parseInt(octave, 10) + 1) * 12 +
+      ({ C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 }[base] ?? 0) +
+      (acc === "#" ? 1 : acc === "b" ? -1 : 0);
+    if (midi >= 36 && midi <= 96) {
+      return `${base}${acc}${octave}`;
+    }
+  }
+  return null;
+}
+
+/**
  * 各表情グループから均等分散で最大 limitPerEmotion 本のWAVを選ぶ。
+ * 同一フォルダ内に複数音階（A3/D4/G4/C5など）がある場合は音階ごとにラウンドロビンで選抜する。
  */
 export function selectRepresentativeWavs<T extends { path: string }>(
   wavFiles: T[],
@@ -99,6 +123,55 @@ export function selectRepresentativeWavs<T extends { path: string }>(
       for (const item of list) selected.add(item.path);
       continue;
     }
+
+    const byNote = new Map<string, T[]>();
+    for (const item of list) {
+      const note = extractNoteKey(item.path);
+      if (!note) continue;
+      const bucket = byNote.get(note) ?? [];
+      bucket.push(item);
+      byNote.set(note, bucket);
+    }
+
+    if (byNote.size >= 2) {
+      const noteBuckets = Array.from(byNote.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([, items]) => items);
+      let picked = 0;
+      let round = 0;
+      while (picked < lim) {
+        let progressed = false;
+        for (const bucket of noteBuckets) {
+          if (picked >= lim) break;
+          if (round < bucket.length) {
+            // 各音階からも偏らないよう均等インデックスで取る
+            const idx =
+              round === 0
+                ? Math.floor(bucket.length / 2)
+                : ((round * (bucket.length - 1)) % bucket.length);
+            const candidate = bucket[idx];
+            if (!selected.has(candidate.path)) {
+              selected.add(candidate.path);
+              picked++;
+              progressed = true;
+            }
+          }
+        }
+        if (!progressed) break;
+        round++;
+      }
+      if (picked < lim) {
+        for (const item of list) {
+          if (picked >= lim) break;
+          if (!selected.has(item.path)) {
+            selected.add(item.path);
+            picked++;
+          }
+        }
+      }
+      continue;
+    }
+
     for (let i = 0; i < lim; i++) {
       const idx =
         lim === 1
