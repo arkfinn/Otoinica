@@ -1,11 +1,11 @@
 {
   "name": "otoinica-web",
   "private": true,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build && node scripts/sync-docs.mjs",
+    "build": "tsc --noEmit && vite build",
     "build:standalone": "tsc --noEmit && node scripts/build-standalone.mjs",
     "preview": "vite preview"
   },

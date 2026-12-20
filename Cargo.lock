@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "analyzer_core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "encoding_rs",
  "proptest",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "analyzer_wasm"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "analyzer_core",
  "serde",

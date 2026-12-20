@@ -6,12 +6,16 @@
 /web/dist/
 /web/.standalone-tmp/
 /web/pkg/
+/docs/
 
 # Standalone generated HTML
 /Otoinica.html
 
 # Local benchmark scripts (contain local voicebank paths/names)
 /crates/analyzer_core/examples/bench_banks.rs
+
+# Private planning / internal notes (not for release)
+/private/
 
 # Logs & OS files
 *.log
