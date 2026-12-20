@@ -101,14 +101,26 @@ export interface ManualAdjustments {
   radar: RadarMetrics;
 }
 
-export interface WorkerRequest {
-  type: "analyze";
-  files: File[];
-  selectedEmotion?: string;
-  wavSampleLimitPerEmotion: number;
-}
+export type WorkerRequest =
+  | {
+      type: "analyze";
+      files: File[];
+      selectedEmotion?: string;
+      wavSampleLimitPerEmotion: number;
+    }
+  | {
+      type: "analyzeZip";
+      zipFile: File;
+      selectedEmotion?: string;
+      wavSampleLimitPerEmotion: number;
+    };
 
 export type WorkerResponse =
   | { type: "progress"; stage: string; current?: number; total?: number }
-  | { type: "result"; output: AnalysisOutput; elapsedMs: number }
+  | {
+      type: "result";
+      output: AnalysisOutput;
+      elapsedMs: number;
+      imageFiles?: File[];
+    }
   | { type: "error"; message: string };

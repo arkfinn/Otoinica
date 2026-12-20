@@ -23,7 +23,6 @@ import type {
   TypeCodeString,
   WorkerResponse,
 } from "./types";
-import { extractVoicePackZip } from "./zip";
 
 const PRESET_COLORS: { hex: string; label: string }[] = [
   { hex: "#3d7a8a", label: "ティールブルー" },
@@ -728,23 +727,23 @@ async function handleFolderFiles(fileList: FileList | null) {
   startAnalysis(files, "フォルダ読込");
 }
 
-async function handleZipFile(file: File | undefined) {
+function handleZipFile(file: File | undefined) {
   if (!file) return;
   const kind = /\.uar$/i.test(file.name) ? "UAR" : "ZIP";
+  state.lastFolderFiles = [];
+  state.isCustomImage = false;
+  state.standeeDataUrl = undefined;
+  state.standeeMeta = undefined;
+  state.extractedColors = null;
+  state.customPrimaryColor = null;
   state.busy = true;
-  setStatus(`${kind} を展開中: ${file.name}…`, "busy");
-  try {
-    const files = await extractVoicePackZip(file, (cur, total) => {
-      setStatus(`${kind} を展開中 (${cur} / ${total})…`, "busy");
-    });
-    startAnalysis(files, `${kind}読込 (${file.name})`);
-  } catch (err) {
-    state.busy = false;
-    setStatus(
-      `${kind} 読み込みエラー: ${err instanceof Error ? err.message : String(err)}`,
-      "error",
-    );
-  }
+  imageNote.textContent = "音源内の画像を探しています…";
+  setStatus(`${kind} を解析中: ${file.name}…`, "busy");
+  worker.postMessage({
+    type: "analyzeZip",
+    zipFile: file,
+    wavSampleLimitPerEmotion: 6,
+  });
 }
 
 worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
@@ -759,6 +758,9 @@ worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
     state.busy = false;
     state.hasLoadedSource = true;
     state.output = msg.output;
+    if (msg.imageFiles) {
+      state.lastFolderFiles = msg.imageFiles;
+    }
     renderSummary();
     renderDiagnostics();
     renderCard();
