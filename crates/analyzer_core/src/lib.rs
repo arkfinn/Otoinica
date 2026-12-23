@@ -68,6 +68,7 @@ struct PackIndex {
     main_bank_dir: Option<String>,
     root_folder_name: Option<String>,
     frq_f0_by_stem: HashMap<String, f64>,
+    frq_voiced_ratio_by_stem: HashMap<String, f64>,
     frq_instability_by_stem: HashMap<String, f64>,
     total_frq_count: usize,
     total_wav_count: usize,
@@ -106,6 +107,7 @@ fn collect_pack_index(files: &[FileEntryRef<'_>]) -> PackIndex {
 
     let mut existing_wav_keys: HashSet<String> = HashSet::new();
     let mut frq_f0_by_stem: HashMap<String, f64> = HashMap::new();
+    let mut frq_voiced_ratio_by_stem: HashMap<String, f64> = HashMap::new();
     let mut frq_instability_by_stem: HashMap<String, f64> = HashMap::new();
     let mut total_frq_count = 0usize;
     let mut total_wav_count = 0usize;
@@ -174,6 +176,7 @@ fn collect_pack_index(files: &[FileEntryRef<'_>]) -> PackIndex {
                     if res.median_f0 > 0.0 {
                         frq_f0_by_stem.insert(key.clone(), res.median_f0);
                     }
+                    frq_voiced_ratio_by_stem.insert(key.clone(), res.voiced_ratio);
                     frq_instability_by_stem.insert(key, res.instability);
                     anomalies.extend(res.anomalies);
                 }
@@ -225,6 +228,7 @@ fn collect_pack_index(files: &[FileEntryRef<'_>]) -> PackIndex {
         main_bank_dir,
         root_folder_name,
         frq_f0_by_stem,
+        frq_voiced_ratio_by_stem,
         frq_instability_by_stem,
         total_frq_count,
         total_wav_count,
@@ -261,6 +265,7 @@ fn collect_emotion_buckets(
     let mut sampled_wav_count = 0usize;
 
     // oto.ini エントリからの音階・件数情報（ブレス専用フォルダは表情バケットを作らない）
+    // .frq が存在する WAV は実測 F0 を優先するため、エイリアス名（"A2"=2番目のA 等）の誤検出を混ぜない
     for entry in &index.oto_entries {
         if is_breath_wav_path(&entry.oto_path) || is_breath_wav_path(&entry.wav_filename) {
             continue;
@@ -268,6 +273,14 @@ fn collect_emotion_buckets(
         let emo = infer_emotion_name(&entry.oto_path, ctx);
         let bucket = buckets.entry(emo).or_default();
         bucket.entry_count += 1;
+        let stem = entry
+            .resolved_wav_key
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .unwrap_or(entry.resolved_wav_key.as_str());
+        if index.frq_f0_by_stem.contains_key(stem) {
+            continue;
+        }
         if let Some(midi) = extract_note_from_text(&entry.alias)
             .or_else(|| extract_note_from_text(&entry.wav_filename))
             .or_else(|| extract_note_from_text(&parent_dir(&entry.oto_path)))
@@ -308,12 +321,21 @@ fn collect_emotion_buckets(
             .map(|(s, _)| s)
             .unwrap_or(lower.as_str());
         if let Some(&f0) = index.frq_f0_by_stem.get(stem) {
-            bucket.hz_values.push(f0);
-            let midi = hz_to_midi(f0);
-            if (40.0..=90.0).contains(&midi) {
-                bucket.midi_values.push(midi);
+            let voiced_ratio = index
+                .frq_voiced_ratio_by_stem
+                .get(stem)
+                .copied()
+                .unwrap_or(1.0);
+            // 台パン等の効果音・ノイズ（有声フレーム比率が極端に低い）は音域・F0統計から除外
+            if voiced_ratio >= 0.15 {
+                bucket.hz_values.push(f0);
+                let midi = hz_to_midi(f0);
+                if (40.0..=90.0).contains(&midi) {
+                    bucket.midi_values.push(midi);
+                }
             }
             if let Some(expected_midi) = extract_note_from_text(norm_path) {
+                let midi = hz_to_midi(f0);
                 let diff = (midi - expected_midi).abs();
                 if diff >= 9.5 {
                     anomalies.push(AnomalyItem {
