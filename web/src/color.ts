@@ -355,13 +355,16 @@ export function extractColorsFromImage(
   const minVividCount = Math.max(12, Math.round(validPixelCount * 0.002));
 
   // 隣接±1ビン（±15°）を加味してスコアを算出する。
-  // 代表色は同ビン内に一定量の鮮やか帯がある場合はそちらを優先し、黒服・影による濁りを防ぐ。
+  // 代表色は同ビン内に一定量（画像全体の0.2%以上かつビン内の3%以上）の鮮やか帯がある場合はそちらを優先し、
+  // 黒服・影による濁りを防ぎつつ、銀髪/パステル髪が1%未満の濃色に上書きされるのを避ける。
   const clusters = bins.map((b, i) => {
     const prev = bins[(i - 1 + BINS) % BINS];
     const next = bins[(i + 1) % BINS];
     const totalWeight = b.weight + prev.weight * 0.45 + next.weight * 0.45;
     const isPeak = b.weight >= prev.weight && b.weight >= next.weight;
-    const useVivid = b.vividCount >= minVividCount && b.vividWeight > 0;
+    const binVividRatio = b.count > 0 ? b.vividCount / b.count : 0;
+    const useVivid =
+      b.vividCount >= minVividCount && binVividRatio >= 0.03 && b.vividWeight > 0;
     const wSum = useVivid ? b.vividWeight : b.weight;
     const r = wSum > 0 ? (useVivid ? b.vividRSum : b.rSum) / wSum : 0;
     const g = wSum > 0 ? (useVivid ? b.vividGSum : b.gSum) / wSum : 0;
