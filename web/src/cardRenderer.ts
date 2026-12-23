@@ -241,7 +241,12 @@ export function renderCardSvg(opts: CardRenderOptions): string {
   const guidePad = isMonoPitch ? 5 : 3;
   const guideMin = isMonoPitch ? rangeCenter - guidePad : rangeMin - guidePad;
   const guideMax = isMonoPitch ? rangeCenter + guidePad : rangeMax + guidePad;
-  const rangeLabel = `${midiToNoteName(guideMin)} – ${midiToNoteName(guideMax)}`;
+  const rangeLabel = isMonoPitch
+    ? `${midiToNoteName(rangeCenter)}`
+    : `${midiToNoteName(guideMin)} – ${midiToNoteName(guideMax)}`;
+  const rangeSubLabel = isMonoPitch
+    ? `単音 · 目安 ${midiToNoteName(guideMin)}–${midiToNoteName(guideMax)}`
+    : "RANGE · 実用目安";
 
   // 画像サイズとアスペクト比から「ミニアイコン（ヘッダー左）」か「ポートレート枠（大きく表示）」かを自動判定
   // OpenUtau の正方形・やや横長の高解像度サムネイルもポートレート枠へ昇格させる
@@ -483,10 +488,12 @@ export function renderCardSvg(opts: CardRenderOptions): string {
     })
     .join("");
 
-  // 音域レンジバー (C3=48 .. C6=84)
+  // 音域レンジバー (複数音源の横並び比較のため下端は C2=36 固定、上限は C6=84 / はみ出し時 C7=96)
   const rngY = 532;
-  const rngMinMidi = 48;
-  const rngMaxMidi = 84;
+  const rngMinMidi = 36;
+  const rngMaxMidi = guideMax > 84 ? 96 : 84;
+  const rngMinLabel = midiToNoteName(rngMinMidi);
+  const rngMaxLabel = midiToNoteName(rngMaxMidi);
   const toRngX = (m: number) =>
     barX + ((clamp(m, rngMinMidi, rngMaxMidi) - rngMinMidi) / (rngMaxMidi - rngMinMidi)) * barW;
   const rngStartX = toRngX(rangeMin);
@@ -498,13 +505,16 @@ export function renderCardSvg(opts: CardRenderOptions): string {
     rngEndX - rngStartX < coreWidth
       ? clamp((rngStartX + rngEndX) / 2 - coreWidth / 2, barX, barX + barW - coreWidth)
       : rngStartX;
+  const monoCenterX = toRngX(rangeCenter);
+  const coreBarSvg = isMonoPitch
+    ? `<line x1="${monoCenterX.toFixed(1)}" y1="${rngY - 2}" x2="${monoCenterX.toFixed(1)}" y2="${rngY + 20}" stroke="${palette.secondaryAccentColor}" stroke-width="2.5" stroke-linecap="round" />
+    <circle cx="${monoCenterX.toFixed(1)}" cy="${rngY + 9}" r="5.5" fill="${palette.secondaryAccentColor}" stroke="${palette.surfaceColor}" stroke-width="1.8" />`
+    : `<rect x="${coreX.toFixed(1)}" y="${rngY + 2}" width="${coreWidth.toFixed(1)}" height="14" rx="7" fill="${palette.secondaryAccentColor}" fill-opacity="0.92" />`;
   const guideSvg = `<rect x="${guideStartX.toFixed(1)}" y="${rngY + 2}" width="${Math.max(24, guideEndX - guideStartX).toFixed(1)}" height="14" rx="7" fill="${palette.secondaryAccentColor}" fill-opacity="0.2" stroke="${palette.secondaryAccentColor}" stroke-opacity="0.68" stroke-width="1.2" stroke-dasharray="4 3" />`;
-  const ticks = [
-    { midi: 48, label: "C3" },
-    { midi: 60, label: "C4" },
-    { midi: 72, label: "C5" },
-    { midi: 84, label: "C6" },
-  ];
+  const ticks: { midi: number; label: string }[] = [];
+  for (let m = rngMinMidi; m <= rngMaxMidi; m += 12) {
+    ticks.push({ midi: m, label: midiToNoteName(m) });
+  }
   const tickSvgs = ticks
     .map((t) => {
       const tx = toRngX(t.midi);
@@ -557,7 +567,7 @@ export function renderCardSvg(opts: CardRenderOptions): string {
 
     <!-- 推奨音域バッジ（2位: サブ） -->
     <rect x="958" y="52" width="166" height="62" rx="14" fill="${palette.secondaryAccentColor}" fill-opacity="0.12" stroke="${palette.secondaryAccentColor}" stroke-opacity="0.65" stroke-width="1.4" />
-    <text x="974" y="75" fill="${palette.mutedInkColor}" font-size="12" font-weight="700">${isMonoPitch ? "RANGE · 単音階目安" : "RANGE · 実用目安"}</text>
+    <text x="974" y="75" fill="${palette.mutedInkColor}" font-size="12" font-weight="700">${escapeXml(rangeSubLabel)}</text>
     <text x="974" y="102" fill="${palette.inkColor}" font-size="22" font-weight="800">${escapeXml(rangeLabel)}</text>
 
     <!-- 抽出カラーチップ 3個（1位 / 2位 / 3位） -->
@@ -588,10 +598,10 @@ export function renderCardSvg(opts: CardRenderOptions): string {
     ${bipolarSvgs}
 
     <rect x="${barX}" y="${rngY - 28}" width="4" height="16" rx="2" fill="${palette.secondaryAccentColor}" />
-    <text x="${barX + 12}" y="${rngY - 14}" fill="${palette.inkColor}" font-size="17" font-weight="700">音域レンジ（C3 – C6） <tspan font-size="12.5" font-weight="600" fill="${palette.mutedInkColor}">破線: 実用目安 (±${guidePad}半音)</tspan></text>
+    <text x="${barX + 12}" y="${rngY - 14}" fill="${palette.inkColor}" font-size="17" font-weight="700">音域レンジ（${rngMinLabel} – ${rngMaxLabel}） <tspan font-size="12.5" font-weight="600" fill="${palette.mutedInkColor}">破線: 実用目安 (±${guidePad}半音)</tspan></text>
     <rect x="${barX}" y="${rngY}" width="${barW}" height="18" rx="9" fill="${palette.bgColor}" stroke="${palette.borderColor}" stroke-width="1" />
     ${guideSvg}
-    <rect x="${coreX.toFixed(1)}" y="${rngY + 2}" width="${coreWidth.toFixed(1)}" height="14" rx="7" fill="${palette.secondaryAccentColor}" fill-opacity="0.92" />
+    ${coreBarSvg}
     ${tickSvgs}
   </g>
 

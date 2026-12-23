@@ -142,18 +142,34 @@ pub fn infer_emotion_name(rel_path: &str, ctx: &BankContext<'_>) -> String {
 
 pub fn is_breath_wav_path(rel_path: &str) -> bool {
     let lower = rel_path.to_lowercase();
-    for seg in lower.split('/') {
+    let segments: Vec<&str> = lower.split('/').collect();
+    for (idx, seg) in segments.iter().enumerate() {
         if seg.contains("breath")
             || seg.contains("br_")
             || seg.contains("_br")
             || seg.contains("ブレス")
             || seg.contains("語尾息")
-            || seg == "息"
+            || *seg == "息"
             || seg.contains("inhale")
             || seg.contains("exhale")
             || seg.contains("gasp")
         {
             return true;
+        }
+        // ファイル名単体の "br" / "br (2)" / "br2" 形式もブレス扱いとする
+        if idx + 1 == segments.len() {
+            let stem = seg.rsplit_once('.').map(|(s, _)| s).unwrap_or(seg).trim();
+            if let Some(rest) = stem.strip_prefix("br") {
+                if rest.is_empty()
+                    || rest.chars().all(|c| {
+                        c.is_ascii_digit()
+                            || c.is_whitespace()
+                            || matches!(c, '(' | ')' | '-' | '_' | '（' | '）')
+                    })
+                {
+                    return true;
+                }
+            }
         }
     }
     false
