@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust tests
+        run: cargo test -p analyzer_core
+
+      - name: Install wasm-pack
+        run: |
+          WASM_PACK_VERSION="v0.15.2"
+          TMPDIR="$(mktemp -d)"
+          curl -sSfL "https://github.com/wasm-bindgen/wasm-pack/releases/download/${WASM_PACK_VERSION}/wasm-pack-${WASM_PACK_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C "${TMPDIR}"
+          install -m 755 "$(find "${TMPDIR}" -type f -name wasm-pack | head -n 1)" "${HOME}/.cargo/bin/wasm-pack"
+          rm -rf "${TMPDIR}"
+          wasm-pack --version
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build Wasm module
+        run: wasm-pack build crates/analyzer_wasm --target web --release --out-dir ../../web/pkg
+
+      - name: Install web dependencies
+        run: npm --prefix web ci
+
+      - name: Build web app
+        run: npm --prefix web run build
