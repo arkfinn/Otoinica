@@ -606,10 +606,7 @@ export function renderCardSvg(opts: CardRenderOptions): string {
 </svg>`.trim();
 }
 
-export async function exportSvgToPngDownload(
-  svgString: string,
-  filename: string,
-): Promise<void> {
+export async function svgToPngBlob(svgString: string): Promise<Blob> {
   const blob = new Blob([svgString], { type: "image/svg+xml;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   try {
@@ -628,7 +625,27 @@ export async function exportSvgToPngDownload(
     if (!ctx) throw new Error("Canvas 2D コンテキストを取得できませんでした");
     ctx.drawImage(img, 0, 0, 1200, 675);
 
-    const pngUrl = canvas.toDataURL("image/png");
+    return await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob((pngBlob) => {
+        if (!pngBlob) {
+          reject(new Error("PNGデータの生成に失敗しました"));
+          return;
+        }
+        resolve(pngBlob);
+      }, "image/png");
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+export async function exportSvgToPngDownload(
+  svgString: string,
+  filename: string,
+): Promise<void> {
+  const pngBlob = await svgToPngBlob(svgString);
+  const pngUrl = URL.createObjectURL(pngBlob);
+  try {
     const link = document.createElement("a");
     link.href = pngUrl;
     link.download = filename;
@@ -636,6 +653,20 @@ export async function exportSvgToPngDownload(
     link.click();
     document.body.removeChild(link);
   } finally {
-    URL.revokeObjectURL(url);
+    URL.revokeObjectURL(pngUrl);
   }
+}
+
+export async function copySvgAsPngToClipboard(
+  svgString: string,
+): Promise<void> {
+  if (!navigator.clipboard?.write || typeof ClipboardItem === "undefined") {
+    throw new Error(
+      "この環境では画像のクリップボードコピーに対応していません（https:// または localhost で開いてください）",
+    );
+  }
+  const pngPromise = svgToPngBlob(svgString);
+  await navigator.clipboard.write([
+    new ClipboardItem({ "image/png": pngPromise }),
+  ]);
 }

@@ -1,5 +1,6 @@
 import "./style.css";
 import {
+  copySvgAsPngToClipboard,
   exportSvgToPngDownload,
   OTOINICA_VERSION,
   renderCardSvg,
@@ -336,7 +337,15 @@ app.innerHTML = `
           <button id="exportPngBtn" class="btn primary full-width" type="button">
             PNGを保存 (1200×675)
           </button>
-          <p class="hint">配布ページのサムネイルやSNSでの音源紹介にそのまま使えるサイズです。</p>
+          <div class="share-actions">
+            <button id="copyPngBtn" class="btn secondary" type="button">
+              画像をコピー
+            </button>
+            <button id="postXBtn" class="btn x-btn" type="button">
+              Xに投稿
+            </button>
+          </div>
+          <p class="hint">画像をコピーすれば保存せずそのままSNSへ <code>Ctrl+V</code> で貼り付けできます。Xに投稿はコピー後に投稿画面を開きます。</p>
         </div>
       </aside>
     </main>
@@ -367,6 +376,33 @@ app.innerHTML = `
       <span>UTAU音源制作者のための、静かでやさしいカード作成・検査ツール</span>
     </footer>
   </div>
+
+  <dialog id="postXDialog" class="guide-dialog" aria-labelledby="postXDialogTitle">
+    <div class="guide-dialog-body">
+      <h2 id="postXDialogTitle" class="guide-dialog-title">Xに投稿する前のご案内</h2>
+      <p class="guide-dialog-lead">
+        Xの仕様上、画像は自動で添付できません。<br />
+        次のボタンから、以下の手順で投稿してください。
+      </p>
+      <ol class="guide-steps">
+        <li>
+          <strong>この後起きること</strong>
+          <span>カード画像をクリップボードにコピーした状態で、本文入力済みのX投稿画面を新しいタブで開きます。</span>
+        </li>
+        <li>
+          <strong>あなたがすること</strong>
+          <span>開いたXの投稿画面で <code>Ctrl+V</code>（Macは <code>Cmd+V</code>）を押して画像を貼り付け、投稿してください。</span>
+        </li>
+      </ol>
+      <p class="guide-dialog-note">
+        ※ コピーがうまくいかない場合やスマホをお使いの場合は、「PNGを保存」してから画像を添付してください。
+      </p>
+      <div class="guide-dialog-actions">
+        <button id="cancelPostXBtn" class="btn ghost" type="button">キャンセル</button>
+        <button id="confirmPostXBtn" class="btn x-btn" type="button">コピーしてXを開く</button>
+      </div>
+    </div>
+  </dialog>
 `;
 
 const statusBar = document.querySelector<HTMLDivElement>("#statusBar")!;
@@ -386,6 +422,11 @@ const customColorInput = document.querySelector<HTMLInputElement>("#customColorI
 const resetColorBtn = document.querySelector<HTMLButtonElement>("#resetColorBtn")!;
 const colorSwatches = document.querySelector<HTMLDivElement>("#colorSwatches")!;
 const exportPngBtn = document.querySelector<HTMLButtonElement>("#exportPngBtn")!;
+const copyPngBtn = document.querySelector<HTMLButtonElement>("#copyPngBtn")!;
+const postXBtn = document.querySelector<HTMLButtonElement>("#postXBtn")!;
+const postXDialog = document.querySelector<HTMLDialogElement>("#postXDialog")!;
+const cancelPostXBtn = document.querySelector<HTMLButtonElement>("#cancelPostXBtn")!;
+const confirmPostXBtn = document.querySelector<HTMLButtonElement>("#confirmPostXBtn")!;
 const anomalyFilter = document.querySelector<HTMLSelectElement>("#anomalyFilter")!;
 const warningsList = document.querySelector<HTMLDivElement>("#warningsList")!;
 const anomalyTableWrap = document.querySelector<HTMLDivElement>("#anomalyTableWrap")!;
@@ -904,6 +945,78 @@ exportPngBtn.addEventListener("click", async () => {
       `PNG 保存に失敗しました: ${err instanceof Error ? err.message : String(err)}`,
       "error",
     );
+  }
+});
+
+copyPngBtn.addEventListener("click", async () => {
+  if (!state.currentSvg) return;
+  copyPngBtn.disabled = true;
+  try {
+    await copySvgAsPngToClipboard(state.currentSvg);
+    setStatus(
+      "画像をクリップボードにコピーしました。XやDiscordに Ctrl+V でそのまま貼り付けできます。",
+      "ok",
+    );
+  } catch (err) {
+    setStatus(
+      `画像コピーに失敗しました: ${err instanceof Error ? err.message : String(err)}`,
+      "error",
+    );
+  } finally {
+    copyPngBtn.disabled = false;
+  }
+});
+
+async function executePostToX() {
+  if (!state.currentSvg) return;
+  const singerName = (state.output.singerName || "UTAU音源").trim();
+  const postText = `「${singerName}」の声質プロファイルを作成しました！\n#UTAU #オトイニカ`;
+  const intentUrl = `https://x.com/intent/post?text=${encodeURIComponent(postText)}`;
+
+  postXBtn.disabled = true;
+  confirmPostXBtn.disabled = true;
+  // ユーザージェスチャーを維持するため、画像コピーと投稿画面の起動を同期で開始する
+  const copyPromise = copySvgAsPngToClipboard(state.currentSvg);
+  window.open(intentUrl, "_blank", "noopener,noreferrer");
+
+  try {
+    await copyPromise;
+    setStatus(
+      "画像をコピーしてXの投稿画面を開きました。Ctrl+V（MacはCmd+V）で画像を貼り付けて投稿してください。",
+      "ok",
+    );
+  } catch (err) {
+    setStatus(
+      `Xの投稿画面を開きました（画像の自動コピーに失敗: ${err instanceof Error ? err.message : String(err)}）。必要に応じてPNGを保存して添付してください。`,
+      "error",
+    );
+  } finally {
+    postXBtn.disabled = false;
+    confirmPostXBtn.disabled = false;
+  }
+}
+
+postXBtn.addEventListener("click", () => {
+  if (!state.currentSvg) return;
+  if (typeof postXDialog.showModal === "function") {
+    postXDialog.showModal();
+  } else {
+    void executePostToX();
+  }
+});
+
+cancelPostXBtn.addEventListener("click", () => {
+  postXDialog.close();
+});
+
+confirmPostXBtn.addEventListener("click", () => {
+  postXDialog.close();
+  void executePostToX();
+});
+
+postXDialog.addEventListener("click", (e) => {
+  if (e.target === postXDialog) {
+    postXDialog.close();
   }
 });
 
