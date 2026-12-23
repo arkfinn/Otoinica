@@ -255,25 +255,32 @@ export function getDefaultPalette(
 }
 
 /**
- * 立ち絵/アイコン画像を64x64へ縮小し、色相ヒストグラム（24ビン＝15°刻み）から
+ * 立ち絵/アイコン画像から色相ヒストグラム（24ビン＝15°刻み）を作成し、
  * 「メインカラー・サブカラー・差し色」の3色を非重複で抽出する。
- * 極端な白・黒・低彩度グレーおよびアニメ顔アップで支配的になりやすい肌色帯を抑制する。
+ * 小さい画像は原寸のまま、大きい画像は最大辺512px・補間なし（ニアレストネイバー）で描画し、
+ * 縮小補間による輪郭線・背景・肌の色混じりを防ぐ。
  */
 export function extractColorsFromImage(
   img: HTMLImageElement,
 ): ExtractedImageColors {
   const fallback = deriveHarmoniousColors("#5b8def");
-  const size = 64;
+  const MAX_DIM = 512;
+  const srcW = img.naturalWidth || img.width || 64;
+  const srcH = img.naturalHeight || img.height || 64;
+  const scale = Math.min(1, MAX_DIM / Math.max(srcW, srcH));
+  const drawW = Math.max(1, Math.round(srcW * scale));
+  const drawH = Math.max(1, Math.round(srcH * scale));
   const canvas = document.createElement("canvas");
-  canvas.width = size;
-  canvas.height = size;
+  canvas.width = drawW;
+  canvas.height = drawH;
   const ctx = canvas.getContext("2d");
   if (!ctx) {
     return fallback;
   }
-  ctx.clearRect(0, 0, size, size);
-  ctx.drawImage(img, 0, 0, size, size);
-  const { data } = ctx.getImageData(0, 0, size, size);
+  ctx.clearRect(0, 0, drawW, drawH);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(img, 0, 0, drawW, drawH);
+  const { data } = ctx.getImageData(0, 0, drawW, drawH);
 
   const BINS = 24; // 15°刻み
   const bins = Array.from({ length: BINS }, (_, idx) => ({
@@ -283,7 +290,13 @@ export function extractColorsFromImage(
     rSum: 0,
     gSum: 0,
     bSum: 0,
+    vividWeight: 0,
+    vividCount: 0,
+    vividRSum: 0,
+    vividGSum: 0,
+    vividBSum: 0,
   }));
+  let validPixelCount = 0;
 
   for (let i = 0; i < data.length; i += 4) {
     const r = data[i];
@@ -296,14 +309,24 @@ export function extractColorsFromImage(
     // 背景白・真っ黒・無彩色グレーを除外（ただし濃紺・深緑など彩度のある暗色はしっかり拾う）
     if (hsl.l > 0.92 || hsl.l < 0.03 || hsl.s < 0.16) continue;
     if (hsl.l < 0.08 && hsl.s < 0.22) continue;
+    validPixelCount += 1;
 
-    // 肌色帯（明るめオレンジ〜桃色）を抑制し、髪・帽子・衣装の色を優先する
-    const isSkinTone =
+    // 肌色帯（明るめオレンジ〜桃色、およびアニメ塗りで多いピンク〜赤み寄りの肌影）を抑制し、
+    // 髪・帽子・衣装の色を優先する。高彩度のピンク髪・赤髪は s <= 0.45 ガードで保護する。
+    const isWarmSkin =
       hsl.h >= 8 &&
       hsl.h <= 52 &&
       hsl.l >= 0.58 &&
       r > g &&
       g > b;
+    const isPinkSkin =
+      (hsl.h >= 340 || hsl.h <= 52) &&
+      hsl.s <= 0.45 &&
+      hsl.l >= 0.5 &&
+      hsl.l <= 0.9 &&
+      r > g &&
+      r > b;
+    const isSkinTone = isWarmSkin || isPinkSkin;
 
     const satWeight = 0.75 + hsl.s * 1.25;
     const lumWeight = hsl.l > 0.85 || hsl.l < 0.06 ? 0.55 : 1.0;
@@ -317,23 +340,40 @@ export function extractColorsFromImage(
     bin.rSum += r * w;
     bin.gSum += g * w;
     bin.bSum += b * w;
+
+    // 同一色相ビン内で「暗い影・黒服」に引っ張られないよう、鮮やか帯の代表色も並行集計する
+    if (hsl.s >= 0.32 && hsl.l >= 0.24 && hsl.l <= 0.78) {
+      const vw = w * (0.5 + hsl.s);
+      bin.vividWeight += vw;
+      bin.vividCount += 1;
+      bin.vividRSum += r * vw;
+      bin.vividGSum += g * vw;
+      bin.vividBSum += b * vw;
+    }
   }
 
-  // 隣接±1ビン（±15°）を加味してスコアを算出するが、代表色はそのビン中心で濁りを防ぐ
+  const minVividCount = Math.max(12, Math.round(validPixelCount * 0.002));
+
+  // 隣接±1ビン（±15°）を加味してスコアを算出する。
+  // 代表色は同ビン内に一定量の鮮やか帯がある場合はそちらを優先し、黒服・影による濁りを防ぐ。
   const clusters = bins.map((b, i) => {
     const prev = bins[(i - 1 + BINS) % BINS];
     const next = bins[(i + 1) % BINS];
     const totalWeight = b.weight + prev.weight * 0.45 + next.weight * 0.45;
     const isPeak = b.weight >= prev.weight && b.weight >= next.weight;
-    const wSum = b.weight;
-    const r = wSum > 0 ? b.rSum / wSum : 0;
-    const g = wSum > 0 ? b.gSum / wSum : 0;
-    const bl = wSum > 0 ? b.bSum / wSum : 0;
+    const useVivid = b.vividCount >= minVividCount && b.vividWeight > 0;
+    const wSum = useVivid ? b.vividWeight : b.weight;
+    const r = wSum > 0 ? (useVivid ? b.vividRSum : b.rSum) / wSum : 0;
+    const g = wSum > 0 ? (useVivid ? b.vividGSum : b.gSum) / wSum : 0;
+    const bl = wSum > 0 ? (useVivid ? b.vividBSum : b.bSum) / wSum : 0;
     const hex = rgbToHex({ r, g, b: bl });
+    const hsl = rgbToHsl({ r, g, b: bl });
     const hue = (i + 0.5) * (360 / BINS);
     return {
       idx: i,
       hue,
+      s: hsl.s,
+      l: hsl.l,
       weight: totalWeight,
       rawWeight: b.weight,
       isPeak,
@@ -347,25 +387,64 @@ export function extractColorsFromImage(
     return b.weight - a.weight;
   });
 
-  const picked: typeof clusters = [];
-  const tryPick = (minHueGap: number, minWeight: number) => {
-    for (const c of clusters) {
-      if (picked.length >= 3) break;
-      if (c.rawWeight <= 0 || c.weight < minWeight) continue;
-      if (picked.some((p) => hueDistance(p.hue, c.hue) < minHueGap)) continue;
-      picked.push(c);
-    }
-  };
-
-  // 1巡目: しっかり色相が離れた上位3色（38°以上離す）
-  tryPick(38, 0.5);
-  // 2巡目: 3色未満なら少し緩めて拾う（22°以上離す）
-  if (picked.length < 3) {
-    tryPick(22, 0.5);
+  const valid = clusters.filter((c) => c.rawWeight > 0 && c.weight >= 0.5);
+  if (valid.length === 0) {
+    return fallback;
   }
 
-  if (picked.length === 0) {
-    return fallback;
+  // 1位（メインカラー）は面積・局所ピーク最大を維持し、キャラの象徴色を壊さない
+  const picked: typeof clusters = [valid[0]];
+  const maxWeight = Math.max(...valid.map((c) => c.weight), 1);
+
+  const toneDistance = (
+    a: { s: number; l: number },
+    b: { s: number; l: number },
+  ) => Math.hypot((a.l - b.l) * 1.35, a.s - b.s);
+
+  const pickNext = (
+    minHueGap: number,
+    allowNonPeak: boolean,
+    enforceMinWeight: boolean,
+  ): (typeof clusters)[number] | null => {
+    let best: (typeof clusters)[number] | null = null;
+    let bestScore = -1;
+    for (const c of valid) {
+      if (picked.includes(c)) continue;
+      if (!allowNonPeak && !c.isPeak) continue;
+      if (enforceMinWeight && c.weight < maxWeight * 0.12) continue;
+      if (picked.some((p) => hueDistance(p.hue, c.hue) < minHueGap)) continue;
+
+      const minHue = Math.min(...picked.map((p) => hueDistance(p.hue, c.hue)));
+      const minTone = Math.min(...picked.map((p) => toneDistance(p, c)));
+      const normW = Math.pow(c.weight / maxWeight, 0.78);
+      // 2・3位（差し色枠）では、輪郭・影由来の暗色（黒っぽく見える帯）を強めに抑制する
+      const nearBlackPenalty =
+        c.l < 0.22 && c.s < 0.38 ? 0.2 : c.l < 0.24 ? 0.35 : 1.0;
+      const toneBonus = 0.45 + clamp(minTone, 0, 1.0) * 0.9;
+      const hueBonus = 0.7 + (minHue / 180) * 0.4;
+      const vividBoost = 0.8 + c.s * 0.45;
+      const score = normW * toneBonus * hueBonus * vividBoost * nearBlackPenalty;
+
+      if (score > bestScore) {
+        bestScore = score;
+        best = c;
+      }
+    }
+    return best;
+  };
+
+  // 2位・3位は色相距離だけでなく明度・彩度のコントラストも加味して選ぶ
+  // 面積下限（maxWeight の 10%）を先に守ることで、極小の影色・輪郭線が勝つのを防ぐ
+  while (picked.length < 3) {
+    const next =
+      pickNext(38, false, true) ??
+      pickNext(38, true, true) ??
+      pickNext(38, false, false) ??
+      pickNext(38, true, false) ??
+      pickNext(22, false, false) ??
+      pickNext(22, true, false);
+    if (!next) break;
+    picked.push(next);
   }
 
   const derived = deriveHarmoniousColors(picked[0].hex);
