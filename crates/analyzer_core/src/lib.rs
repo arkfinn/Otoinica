@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bank::{dir_depth, infer_emotion_name, is_breath_wav_path, BankContext, BankRoot};
 use classify::classify_voice;
-use dsp::extract_audio_features;
+use dsp::{estimate_f0_shs, extract_audio_features};
 use frq::{analyze_frq, parse_frq};
 use metrics::{average_bipolar, average_radar, summarize_emotion, EmotionBucket};
 use model::{
@@ -23,7 +23,7 @@ use model::{
 use parser::{
     check_missing_wavs, decode_text_auto, join_path, normalize_rel_path, parent_dir,
     parse_character_txt, parse_character_yaml, parse_oto_ini, parse_prefix_map, OtoEntry,
-    PrefixMapRule,
+    PrefixMapRule, SubbankRule,
 };
 use pitch::{extract_note_from_text, hz_to_midi, midi_to_note_name, parse_note_name};
 use wav::{decode_wav_mono, parse_wav_header, validate_wav_header};
@@ -65,6 +65,7 @@ struct PackIndex {
     singer_name: Option<String>,
     main_image_path: Option<String>,
     subbank_labels: Vec<String>,
+    subbank_rules: Vec<SubbankRule>,
     bank_roots: Vec<BankRoot>,
     main_bank_dir: Option<String>,
     root_folder_name: Option<String>,
@@ -98,6 +99,7 @@ fn collect_pack_index(files: &[FileEntryRef<'_>]) -> PackIndex {
     let mut oto_entries: Vec<OtoEntry> = Vec::new();
     let mut prefix_rules: Vec<PrefixMapRule> = Vec::new();
     let mut subbank_labels: Vec<String> = Vec::new();
+    let mut subbank_rules: Vec<SubbankRule> = Vec::new();
     let mut bank_roots_map: BTreeMap<String, BankRoot> = BTreeMap::new();
 
     let root_folder_name: Option<String> = files
@@ -138,6 +140,7 @@ fn collect_pack_index(files: &[FileEntryRef<'_>]) -> PackIndex {
                     subbank_labels.push(label);
                 }
             }
+            subbank_rules.extend(meta.subbank_rules);
         } else if file_name == "character.txt" {
             let dec = decode_text_auto(file.bytes);
             if dec.used_shift_jis {
@@ -225,6 +228,7 @@ fn collect_pack_index(files: &[FileEntryRef<'_>]) -> PackIndex {
         singer_name,
         main_image_path,
         subbank_labels,
+        subbank_rules,
         bank_roots,
         main_bank_dir,
         root_folder_name,
@@ -260,6 +264,9 @@ fn collect_emotion_buckets(
         .collect();
 
     let mut buckets: BTreeMap<String, EmotionBucket> = BTreeMap::new();
+    let mut measured_midis_by_emo: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut shs_fallback_midis_by_emo: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut text_midis_by_emo: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut anomalies: Vec<AnomalyItem> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let sample_limit = wav_sample_limit_per_emotion.max(1);
@@ -272,7 +279,7 @@ fn collect_emotion_buckets(
             continue;
         }
         let emo = infer_emotion_name(&entry.oto_path, ctx);
-        let bucket = buckets.entry(emo).or_default();
+        let bucket = buckets.entry(emo.clone()).or_default();
         bucket.entry_count += 1;
         let stem = entry
             .resolved_wav_key
@@ -286,7 +293,7 @@ fn collect_emotion_buckets(
             .or_else(|| extract_note_from_text(&entry.wav_filename))
             .or_else(|| extract_note_from_text(&parent_dir(&entry.oto_path)))
         {
-            bucket.midi_values.push(midi);
+            text_midis_by_emo.entry(emo).or_default().push(midi);
         }
     }
 
@@ -315,7 +322,7 @@ fn collect_emotion_buckets(
         }
 
         let emo = infer_emotion_name(norm_path, ctx);
-        let bucket = buckets.entry(emo).or_default();
+        let bucket = buckets.entry(emo.clone()).or_default();
 
         let stem = lower
             .rsplit_once('.')
@@ -327,12 +334,21 @@ fn collect_emotion_buckets(
                 .get(stem)
                 .copied()
                 .unwrap_or(1.0);
-            // 台パン等の効果音・ノイズ（有声フレーム比率が極端に低い）は音域・F0統計から除外
-            if voiced_ratio >= 0.15 {
+            let instability = index
+                .frq_instability_by_stem
+                .get(stem)
+                .copied()
+                .unwrap_or(0.0);
+            // 台パン等の効果音・ノイズ（有声フレーム比率が極端に低い）や、
+            // デスボ・スクリーム・オクターブ飛び（F0不安定度が極端に高い）は音域・F0統計から除外
+            if voiced_ratio >= 0.15 && instability <= 0.60 {
                 bucket.hz_values.push(f0);
                 let midi = hz_to_midi(f0);
                 if (40.0..=90.0).contains(&midi) {
-                    bucket.midi_values.push(midi);
+                    measured_midis_by_emo
+                        .entry(emo.clone())
+                        .or_default()
+                        .push(midi);
                 }
             }
             if let Some(expected_midi) = extract_note_from_text(norm_path) {
@@ -355,7 +371,7 @@ fn collect_emotion_buckets(
                 }
             }
         } else if let Some(midi) = extract_note_from_text(norm_path) {
-            bucket.midi_values.push(midi);
+            text_midis_by_emo.entry(emo.clone()).or_default().push(midi);
         }
         if let Some(&inst) = index.frq_instability_by_stem.get(stem) {
             bucket.instabilities.push(inst);
@@ -367,19 +383,76 @@ fn collect_emotion_buckets(
         }
         if let Some(samples) = decode_wav_mono(file.bytes, &header) {
             let frq_hint = index.frq_f0_by_stem.get(stem).copied();
+            let frq_inst = index.frq_instability_by_stem.get(stem).copied().unwrap_or(0.0);
+            let need_shs = frq_hint.is_none() || frq_inst > 0.60;
+            let shs_est = if need_shs {
+                estimate_f0_shs(&samples, header.sample_rate as f64)
+            } else {
+                None
+            };
+            if let Some((shs_midi, shs_ratio)) = shs_est {
+                if (40.0..=90.0).contains(&shs_midi) {
+                    if shs_ratio >= 2.2 {
+                        // 通常歌唱・芯のあるささやき（ユフ等）は高信頼な実測として採用
+                        measured_midis_by_emo
+                            .entry(emo.clone())
+                            .or_default()
+                            .push(shs_midi);
+                        bucket.hz_values.push(pitch::midi_to_hz(shs_midi));
+                    } else if shs_ratio >= 1.25 {
+                        // 歪み・デスボ・スクリーム等は通常バケットを汚染しない参考値として保持
+                        shs_fallback_midis_by_emo
+                            .entry(emo.clone())
+                            .or_default()
+                            .push(shs_midi);
+                    }
+                }
+            }
             if let Some(feat) = extract_audio_features(&samples, header.sample_rate as f64, frq_hint)
             {
-                if feat.estimated_f0 > 40.0 && feat.estimated_f0 < 1600.0 {
+                // .frq が無い WAV かつ SHS で高信頼ピッチが取れなかった場合のみ、
+                // 周期性・調波性が十分ある高信頼フレームに限り音域統計へ採用する
+                if frq_hint.is_none()
+                    && shs_est.map(|(_, r)| r >= 2.2) != Some(true)
+                    && feat.estimated_f0 > 40.0
+                    && feat.estimated_f0 < 1600.0
+                    && feat.periodicity >= 0.45
+                    && feat.hnr_approx >= 0.30
+                {
                     bucket.hz_values.push(feat.estimated_f0);
                     let midi = hz_to_midi(feat.estimated_f0);
                     if (40.0..=90.0).contains(&midi) {
-                        bucket.midi_values.push(midi);
+                        measured_midis_by_emo
+                            .entry(emo.clone())
+                            .or_default()
+                            .push(midi);
                     }
                 }
                 bucket.features.push(feat);
                 bucket.sampled_wavs += 1;
                 sampled_wav_count += 1;
             }
+        }
+    }
+
+    // 実測値（.frq の安定フレーム または 高信頼SHS/DSP）が十分にあるバケットでは、
+    // フォルダ名ズレや歪み参考値を混ぜない。
+    // 実測値が足りない特殊発声（デスボ・スクリーム等）では SHS 参考値を優先し、
+    // それも無い場合のみテキスト由来フォールバックへ落とす。
+    for (emo, bucket) in &mut buckets {
+        let measured = measured_midis_by_emo.remove(emo).unwrap_or_default();
+        if measured.len() >= 5 {
+            bucket.midi_values = measured;
+        } else if let Some(mut shs_fb) = shs_fallback_midis_by_emo.remove(emo) {
+            let mut combined = measured;
+            combined.append(&mut shs_fb);
+            bucket.midi_values = combined;
+        } else {
+            let mut combined = measured;
+            if let Some(mut text_midis) = text_midis_by_emo.remove(emo) {
+                combined.append(&mut text_midis);
+            }
+            bucket.midi_values = combined;
         }
     }
 
@@ -420,6 +493,7 @@ pub fn analyze_voice_pack_refs(
             bank_roots: &index.bank_roots,
             main_bank_dir: index.main_bank_dir.as_deref(),
             subbank_labels: &index.subbank_labels,
+            subbank_rules: &index.subbank_rules,
             prefix_rules: &index.prefix_rules,
             root_folder_name: index.root_folder_name.as_deref(),
         };
@@ -768,6 +842,119 @@ mod tests {
                 .iter()
                 .any(|a| a.code == AnomalyCode::WavMismatch),
             "unreferenced stereo WAV should not trigger WavMismatch"
+        );
+    }
+
+    #[test]
+    fn test_folder_note_fallback_not_mixed_when_frq_present() {
+        let mut files = Vec::new();
+        let mut oto = String::new();
+        // F4フォルダ内に実測C4(261.6Hz)の.frq付きWAVが6本
+        let frq_pairs: Vec<(f64, f64)> = (0..12).map(|_| (261.63, 10.0)).collect();
+        let frq_bytes = make_frq_bytes(&frq_pairs);
+        let wav_bytes = make_wav_bytes(44100, 16, 1, 261.63, 4096);
+        for i in 0..6 {
+            let name = format!("v{i}.wav");
+            oto.push_str(&format!("{name}=- あ{i},10,50,-100,20,5\n"));
+            files.push(FileEntryInput {
+                path: format!("Singer/F4/{name}"),
+                bytes: wav_bytes.clone(),
+                header_only: true,
+            });
+            files.push(FileEntryInput {
+                path: format!("Singer/F4/v{i}_wav.frq"),
+                bytes: frq_bytes.clone(),
+                header_only: false,
+            });
+        }
+        // .frqなしのotoエントリが混在（従来は親フォルダF4=65.0が混入していた）
+        for i in 6..12 {
+            oto.push_str(&format!("nofrq{i}.wav=- い{i},10,50,-100,20,5\n"));
+        }
+        files.push(FileEntryInput {
+            path: "Singer/F4/oto.ini".to_string(),
+            bytes: oto.into_bytes(),
+            header_only: false,
+        });
+
+        let out = analyze_voice_pack(&AnalysisInput {
+            files,
+            selected_emotion: None,
+            wav_sample_limit_per_emotion: 3,
+        });
+        assert_eq!(out.emotions.len(), 1);
+        let emo = &out.emotions[0];
+        assert!(
+            emo.min_midi >= 59.5 && emo.max_midi <= 61.0,
+            "expected C4-only range without F4 folder fallback, got {}..{}",
+            emo.min_midi,
+            emo.max_midi
+        );
+    }
+
+    #[test]
+    fn test_unstable_scream_frq_excluded_from_pitch_range() {
+        let mut files = Vec::new();
+        let mut oto = String::new();
+        // 安定したC4(261.6Hz)の.frq付きWAVが6本
+        let stable_pairs: Vec<(f64, f64)> = (0..12).map(|_| (261.63, 10.0)).collect();
+        let stable_frq = make_frq_bytes(&stable_pairs);
+        // デスボ/スクリーム風にF0がG2〜F5で激しくジャンプする不安定な.frq付きWAVが2本
+        let scream_pairs: Vec<(f64, f64)> = (0..12)
+            .map(|i| {
+                let f = if i % 2 == 0 { 98.0 } else { 698.46 };
+                (f, 10.0)
+            })
+            .collect();
+        let scream_frq = make_frq_bytes(&scream_pairs);
+        let wav_bytes = make_wav_bytes(44100, 16, 1, 261.63, 4096);
+
+        for i in 0..6 {
+            let name = format!("s{i}.wav");
+            oto.push_str(&format!("{name}=- あ{i},10,50,-100,20,5\n"));
+            files.push(FileEntryInput {
+                path: format!("Singer/Main/{name}"),
+                bytes: wav_bytes.clone(),
+                header_only: true,
+            });
+            files.push(FileEntryInput {
+                path: format!("Singer/Main/s{i}_wav.frq"),
+                bytes: stable_frq.clone(),
+                header_only: false,
+            });
+        }
+        for i in 0..2 {
+            let name = format!("g{i}.wav");
+            oto.push_str(&format!("{name}=- が{i},10,50,-100,20,5\n"));
+            files.push(FileEntryInput {
+                path: format!("Singer/Main/{name}"),
+                bytes: wav_bytes.clone(),
+                header_only: true,
+            });
+            files.push(FileEntryInput {
+                path: format!("Singer/Main/g{i}_wav.frq"),
+                bytes: scream_frq.clone(),
+                header_only: false,
+            });
+        }
+        files.push(FileEntryInput {
+            path: "Singer/Main/oto.ini".to_string(),
+            bytes: oto.into_bytes(),
+            header_only: false,
+        });
+
+        let out = analyze_voice_pack(&AnalysisInput {
+            files,
+            selected_emotion: None,
+            wav_sample_limit_per_emotion: 3,
+        });
+        assert_eq!(out.emotions.len(), 1);
+        let emo = &out.emotions[0];
+        assert!(
+            emo.min_midi >= 59.5 && emo.max_midi <= 61.0,
+            "unstable scream FRQ should not widen range, got {}..{}",
+            emo.min_midi,
+            emo.max_midi
         );
     }
 }

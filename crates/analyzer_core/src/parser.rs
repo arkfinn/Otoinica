@@ -208,10 +208,18 @@ pub fn parse_prefix_map(text: &str) -> Vec<PrefixMapRule> {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct SubbankRule {
+    pub color: Option<String>,
+    pub prefix: Option<String>,
+    pub suffix: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct CharacterMeta {
     pub name: Option<String>,
     pub image: Option<String>,
     pub subbank_labels: Vec<String>,
+    pub subbank_rules: Vec<SubbankRule>,
 }
 
 fn unquote_yaml_value(raw: &str) -> String {
@@ -224,17 +232,32 @@ fn unquote_yaml_value(raw: &str) -> String {
     s.to_string()
 }
 
-/// character.yaml から音源名・画像パス・subbanks の接頭辞/接尾辞を軽量抽出する。
+/// character.yaml から音源名・画像パス・subbanks の color/接頭辞/接尾辞を軽量抽出する。
 pub fn parse_character_yaml(text: &str) -> CharacterMeta {
     let mut meta = CharacterMeta::default();
     let mut in_subbanks = false;
+    let mut current_rule: Option<SubbankRule> = None;
+
+    let flush_rule = |rule: &mut Option<SubbankRule>, rules: &mut Vec<SubbankRule>| {
+        if let Some(r) = rule.take() {
+            if r.color.is_some() || r.prefix.is_some() || r.suffix.is_some() {
+                rules.push(r);
+            }
+        }
+    };
+
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let indent = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
-        if indent == 0 {
+        let is_list_item = trimmed.starts_with('-');
+
+        // OpenUtau の character.yaml では `subbanks:` 直下の `- color:` が indent 0 になることがあるため、
+        // リスト項目（`- `始まり）では `in_subbanks` を終了させない
+        if indent == 0 && !is_list_item {
+            flush_rule(&mut current_rule, &mut meta.subbank_rules);
             in_subbanks = false;
             if let Some((k, v)) = trimmed.split_once(':') {
                 let key = k.trim();
@@ -253,19 +276,51 @@ pub fn parse_character_yaml(text: &str) -> CharacterMeta {
                 }
             }
         } else if in_subbanks {
+            if is_list_item {
+                flush_rule(&mut current_rule, &mut meta.subbank_rules);
+                current_rule = Some(SubbankRule::default());
+            }
             let item = trimmed.strip_prefix('-').unwrap_or(trimmed).trim();
             if let Some((k, v)) = item.split_once(':') {
                 let key = k.trim();
                 let val = unquote_yaml_value(v);
-                if matches!(key, "suffix" | "prefix" | "label" | "name")
-                    && !val.is_empty()
-                    && !meta.subbank_labels.contains(&val)
-                {
-                    meta.subbank_labels.push(val);
+                let rule = current_rule.get_or_insert_with(SubbankRule::default);
+                match key {
+                    "color" => {
+                        rule.color = Some(val);
+                    }
+                    "suffix" => {
+                        if !val.is_empty() {
+                            if !meta.subbank_labels.contains(&val) {
+                                meta.subbank_labels.push(val.clone());
+                            }
+                            rule.suffix = Some(val);
+                        }
+                    }
+                    "prefix" => {
+                        if !val.is_empty() {
+                            if !meta.subbank_labels.contains(&val) {
+                                meta.subbank_labels.push(val.clone());
+                            }
+                            rule.prefix = Some(val);
+                        }
+                    }
+                    "label" | "name" => {
+                        if !val.is_empty() {
+                            if !meta.subbank_labels.contains(&val) {
+                                meta.subbank_labels.push(val.clone());
+                            }
+                            if rule.color.is_none() {
+                                rule.color = Some(val);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
     }
+    flush_rule(&mut current_rule, &mut meta.subbank_rules);
     meta
 }
 

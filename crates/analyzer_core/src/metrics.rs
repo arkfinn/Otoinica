@@ -71,8 +71,25 @@ pub fn estimate_midi_range(midi_values: Vec<f64>, prefix_midis: &[f64]) -> (f64,
         .into_iter()
         .filter(|m| m.is_finite() && (40.0..=90.0).contains(m))
         .collect();
+    // prefix.map が全鍵盤（C1-B7 等、3オクターブ超）を埋めているだけのダミー表の場合は
+    // 音域根拠として使わず、無音/不定時の既定レンジへフォールバックする
     if midi_pool.is_empty() && !prefix_midis.is_empty() {
-        midi_pool = prefix_midis.to_vec();
+        let mut p_min = f64::INFINITY;
+        let mut p_max = f64::NEG_INFINITY;
+        for &m in prefix_midis {
+            if m.is_finite() {
+                p_min = p_min.min(m);
+                p_max = p_max.max(m);
+            }
+        }
+        let span = p_max - p_min;
+        if prefix_midis.len() < 48 && span <= 36.0 {
+            midi_pool = prefix_midis
+                .iter()
+                .copied()
+                .filter(|m| m.is_finite() && (40.0..=90.0).contains(m))
+                .collect();
+        }
     }
     if midi_pool.is_empty() {
         return (55.0, 74.0, 64.0);
@@ -155,8 +172,9 @@ struct BipolarResult {
 
 fn compute_bipolar_bars(stats: &FeatureStats) -> BipolarResult {
     // 0) 声の厚み (pitch_bandスロット): 収録音階(F0)の帯域跨ぎを避け、
-    //    低次倍音(H2-H3)に対する中高域倍音(H4-H8)のF0相対比から声質の重さ・軽さを算出する
-    let pitch_band = ((stats.med_body + 12.0) / 12.0).clamp(-1.0, 1.0);
+    //    低次倍音(H2-H3)に対する中高域倍音(H4-H8)のF0相対比から声質の重さ・軽さを算出する。
+    //    線形クランプだと 0dB 以上で +1.0 に張り付くため、tanh で両端のみ穏やかに圧縮する。
+    let pitch_band = ((stats.med_body + 12.0) / 12.0).tanh();
 
     // 1) 息 / 芯 (texture): H1-H2（基音過多＝息、第2倍音優位＝芯）+ スペクトル傾斜 + 周期性
     //    H1-H2: +10dB -> -1.0 (息/エアリー), -6dB -> +1.0 (芯/ソリッド)
