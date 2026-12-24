@@ -8,8 +8,8 @@ import {
 } from "./cardRenderer";
 import {
   buildPaletteFromColors,
-  buildPaletteFromPrimary,
-  extractColorsFromImage,
+  deriveHarmoniousColors,
+  extractColorsFromImageAsync,
   getDefaultPalette,
   type ExtractedImageColors,
 } from "./color";
@@ -193,6 +193,9 @@ const state = {
   theme: "light" as CardTheme,
   extractedColors: null as ExtractedImageColors | null,
   customPrimaryColor: null as string | null,
+  customSecondaryColor: null as string | null,
+  customTertiaryColor: null as string | null,
+  activeColorSlot: "primary" as "primary" | "secondary" | "tertiary",
   standeeDataUrl: undefined as string | undefined,
   standeeMeta: undefined as StandeeMeta | undefined,
   isCustomImage: false,
@@ -312,12 +315,25 @@ app.innerHTML = `
               <button id="themeLightBtn" class="seg-btn active" type="button">ライトカード</button>
               <button id="themeDarkBtn" class="seg-btn" type="button">ダークカード</button>
             </div>
+            <div class="color-slots" id="colorSlots" role="group" aria-label="編集するカラー枠">
+              <button type="button" class="color-slot active" data-slot="primary">
+                <span class="color-slot-dot" data-dot="primary"></span>
+                <span>メイン</span>
+              </button>
+              <button type="button" class="color-slot" data-slot="secondary">
+                <span class="color-slot-dot" data-dot="secondary"></span>
+                <span>サブ</span>
+              </button>
+              <button type="button" class="color-slot" data-slot="tertiary">
+                <span class="color-slot-dot" data-dot="tertiary"></span>
+                <span>差し色</span>
+              </button>
+            </div>
             <div class="color-picker-row">
               <label class="field-inline" for="customColorInput">
-                <span>メイン色</span>
+                <span id="customColorLabel">メイン色</span>
                 <input id="customColorInput" type="color" value="#3d7a8a" />
               </label>
-              <button id="resetColorBtn" class="btn tiny ghost" type="button">自動に戻す</button>
             </div>
             <div class="swatches" id="colorSwatches" aria-label="おすすめカラー">
               ${PRESET_COLORS.map(
@@ -325,7 +341,11 @@ app.innerHTML = `
                   `<button type="button" class="swatch" data-hex="${c.hex}" title="${c.label}" style="background:${c.hex};"></button>`,
               ).join("")}
             </div>
-            <p class="hint">サブカラー・差し色はメイン色に合わせて自動で調和させます。</p>
+            <p class="hint">枠（メイン / サブ / 差し色）を選んで、色を入れ替えられます。</p>
+            <div class="color-actions">
+              <button id="harmonizeColorBtn" class="btn tiny ghost" type="button" title="今のメイン色をもとに、サブ・差し色を選び直します">メインに合わせる</button>
+              <button id="resetColorBtn" class="btn tiny ghost" type="button">初期の色に戻す</button>
+            </div>
           </div>
         </details>
 
@@ -418,7 +438,10 @@ const imageZoomSlider = document.querySelector<HTMLInputElement>("#imageZoomSlid
 const imageOffsetYSlider = document.querySelector<HTMLInputElement>("#imageOffsetYSlider")!;
 const themeLightBtn = document.querySelector<HTMLButtonElement>("#themeLightBtn")!;
 const themeDarkBtn = document.querySelector<HTMLButtonElement>("#themeDarkBtn")!;
+const colorSlots = document.querySelector<HTMLDivElement>("#colorSlots")!;
+const customColorLabel = document.querySelector<HTMLSpanElement>("#customColorLabel")!;
 const customColorInput = document.querySelector<HTMLInputElement>("#customColorInput")!;
+const harmonizeColorBtn = document.querySelector<HTMLButtonElement>("#harmonizeColorBtn")!;
 const resetColorBtn = document.querySelector<HTMLButtonElement>("#resetColorBtn")!;
 const colorSwatches = document.querySelector<HTMLDivElement>("#colorSwatches")!;
 const exportPngBtn = document.querySelector<HTMLButtonElement>("#exportPngBtn")!;
@@ -534,22 +557,108 @@ function escapeHtml(text: string): string {
 }
 
 function getActivePalette(group: GroupCode) {
-  if (state.customPrimaryColor) {
-    return buildPaletteFromPrimary(state.customPrimaryColor, state.theme);
-  }
-  if (state.extractedColors) {
-    return buildPaletteFromColors(state.extractedColors, state.theme);
-  }
-  return getDefaultPalette(group, state.theme);
+  const base = state.extractedColors
+    ? state.extractedColors
+    : (() => {
+        const def = getDefaultPalette(group, state.theme);
+        return {
+          primary: def.primaryColor,
+          secondary: def.secondaryColor,
+          tertiary: def.tertiaryColor,
+        };
+      })();
+  return buildPaletteFromColors(
+    {
+      primary: state.customPrimaryColor ?? base.primary,
+      secondary: state.customSecondaryColor ?? base.secondary,
+      tertiary: state.customTertiaryColor ?? base.tertiary,
+    },
+    state.theme,
+  );
 }
 
-function syncColorControls(primaryHex: string) {
-  if (/^#[0-9a-fA-F]{6}$/.test(primaryHex)) {
-    customColorInput.value = primaryHex.toLowerCase();
+function getSlotHex(palette: {
+  primaryColor: string;
+  secondaryColor: string;
+  tertiaryColor: string;
+}): string {
+  if (state.activeColorSlot === "secondary") return palette.secondaryColor;
+  if (state.activeColorSlot === "tertiary") return palette.tertiaryColor;
+  return palette.primaryColor;
+}
+
+function setActiveSlotColor(hex: string) {
+  if (state.activeColorSlot === "secondary") {
+    state.customSecondaryColor = hex;
+  } else if (state.activeColorSlot === "tertiary") {
+    state.customTertiaryColor = hex;
+  } else {
+    state.customPrimaryColor = hex;
   }
-  const activeHex = state.customPrimaryColor?.toLowerCase() ?? "";
+}
+
+function clearCustomColors() {
+  state.customPrimaryColor = null;
+  state.customSecondaryColor = null;
+  state.customTertiaryColor = null;
+}
+
+function renderColorSwatches() {
+  const extracted = state.extractedColors?.candidates;
+  if (extracted && extracted.length > 0) {
+    colorSwatches.setAttribute("aria-label", "画像から抽出した候補カラー");
+    colorSwatches.innerHTML = extracted
+      .map((hex, i) => {
+        const label =
+          i === 0
+            ? `抽出1位（${hex}）`
+            : i === 1
+              ? `抽出2位（${hex}）`
+              : i === 2
+                ? `抽出3位（${hex}）`
+                : `抽出候補 ${i + 1}（${hex}）`;
+        return `<button type="button" class="swatch" data-hex="${hex}" title="${label}" style="background:${hex};"></button>`;
+      })
+      .join("");
+  } else {
+    colorSwatches.setAttribute("aria-label", "おすすめカラー");
+    colorSwatches.innerHTML = PRESET_COLORS.map(
+      (c) =>
+        `<button type="button" class="swatch" data-hex="${c.hex}" title="${c.label}" style="background:${c.hex};"></button>`,
+    ).join("");
+  }
+}
+
+function syncColorControls(palette: {
+  primaryColor: string;
+  secondaryColor: string;
+  tertiaryColor: string;
+}) {
+  const slotLabels = {
+    primary: "メイン色",
+    secondary: "サブ色",
+    tertiary: "差し色",
+  };
+  customColorLabel.textContent = slotLabels[state.activeColorSlot];
+  colorSlots.querySelectorAll<HTMLButtonElement>(".color-slot").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.slot === state.activeColorSlot);
+  });
+  const primaryDot = colorSlots.querySelector<HTMLSpanElement>('[data-dot="primary"]');
+  const secondaryDot = colorSlots.querySelector<HTMLSpanElement>('[data-dot="secondary"]');
+  const tertiaryDot = colorSlots.querySelector<HTMLSpanElement>('[data-dot="tertiary"]');
+  if (primaryDot) primaryDot.style.background = palette.primaryColor;
+  if (secondaryDot) secondaryDot.style.background = palette.secondaryColor;
+  if (tertiaryDot) tertiaryDot.style.background = palette.tertiaryColor;
+
+  const activeHex = getSlotHex(palette);
+  if (/^#[0-9a-fA-F]{6}$/.test(activeHex)) {
+    customColorInput.value = activeHex.toLowerCase();
+  }
+  resetColorBtn.textContent = state.extractedColors ? "画像の色に戻す" : "初期の色に戻す";
+  renderColorSwatches();
+  const normalizedActive = activeHex.toLowerCase();
   colorSwatches.querySelectorAll<HTMLButtonElement>(".swatch").forEach((btn) => {
-    btn.classList.toggle("active", (btn.dataset.hex ?? "").toLowerCase() === activeHex);
+    btn.classList.toggle("active", (btn.dataset.hex ?? "").toLowerCase() === normalizedActive);
   });
 }
 
@@ -560,7 +669,7 @@ function renderCard() {
   const group = classification.primary[0] as GroupCode;
   const palette = getActivePalette(group);
 
-  syncColorControls(palette.primaryColor);
+  syncColorControls(palette);
 
   state.currentSvg = renderCardSvg({
     output: state.output,
@@ -711,14 +820,14 @@ function applyImageFile(file: File, isCustom: boolean) {
     const dataUrl = typeof reader.result === "string" ? reader.result : undefined;
     if (!dataUrl) return;
     const img = new Image();
-    img.onload = () => {
+    img.onload = async () => {
       const trimmed = trimTransparentImage(img, dataUrl);
       state.standeeDataUrl = trimmed.dataUrl;
       state.standeeMeta = { width: trimmed.width, height: trimmed.height };
-      state.extractedColors = extractColorsFromImage(img);
+      state.extractedColors = await extractColorsFromImageAsync(img);
       if (isCustom) {
         // 立ち絵を差し替えた時は新しい画像の配色に自動で合わせる
-        state.customPrimaryColor = null;
+        clearCustomColors();
       }
       state.isCustomImage = isCustom;
       renderCard();
@@ -740,7 +849,7 @@ function startAnalysis(files: File[], sourceLabel: string) {
   state.standeeDataUrl = undefined;
   state.standeeMeta = undefined;
   state.extractedColors = null;
-  state.customPrimaryColor = null;
+  clearCustomColors();
   state.busy = true;
   imageNote.textContent = "音源内の画像を探しています…";
   setStatus(`${sourceLabel}: ${files.length} 件のファイルをスキャン中…`, "busy");
@@ -776,7 +885,7 @@ function handleZipFile(file: File | undefined) {
   state.standeeDataUrl = undefined;
   state.standeeMeta = undefined;
   state.extractedColors = null;
-  state.customPrimaryColor = null;
+  clearCustomColors();
   state.busy = true;
   imageNote.textContent = "音源内の画像を探しています…";
   setStatus(`${kind} を解析中: ${file.name}…`, "busy");
@@ -902,8 +1011,19 @@ function setTheme(theme: CardTheme) {
 themeLightBtn.addEventListener("click", () => setTheme("light"));
 themeDarkBtn.addEventListener("click", () => setTheme("dark"));
 
+colorSlots.addEventListener("click", (e) => {
+  const target = e.target;
+  if (!(target instanceof Element)) return;
+  const btn = target.closest<HTMLButtonElement>(".color-slot");
+  const slot = btn?.dataset.slot;
+  if (slot === "primary" || slot === "secondary" || slot === "tertiary") {
+    state.activeColorSlot = slot;
+    renderCard();
+  }
+});
+
 customColorInput.addEventListener("input", () => {
-  state.customPrimaryColor = customColorInput.value;
+  setActiveSlotColor(customColorInput.value);
   renderCard();
 });
 
@@ -912,17 +1032,31 @@ colorSwatches.addEventListener("click", (e) => {
   if (!(target instanceof HTMLButtonElement)) return;
   const hex = target.dataset.hex;
   if (!hex) return;
-  state.customPrimaryColor = hex;
+  setActiveSlotColor(hex);
   renderCard();
 });
 
+harmonizeColorBtn.addEventListener("click", () => {
+  const displayBipolar = averageBipolar(state.output);
+  const displayRadar = averageRadar(state.output);
+  const classification = reclassifyClient(displayBipolar, displayRadar);
+  const group = classification.primary[0] as GroupCode;
+  const currentPrimary = getActivePalette(group).primaryColor;
+  const harmonized = deriveHarmoniousColors(currentPrimary);
+  state.customPrimaryColor = harmonized.primary;
+  state.customSecondaryColor = harmonized.secondary;
+  state.customTertiaryColor = harmonized.tertiary;
+  renderCard();
+  setStatus("メイン色をもとに、サブ・差し色を合わせました。", "ok");
+});
+
 resetColorBtn.addEventListener("click", () => {
-  state.customPrimaryColor = null;
+  clearCustomColors();
   renderCard();
   setStatus(
     state.extractedColors
-      ? "立ち絵から自動抽出したテーマカラーに戻しました。"
-      : "声質タイプに合わせたデフォルトカラーに戻しました。",
+      ? "画像から抽出した元の3色に戻しました。"
+      : "声質タイプに合わせた初期の色に戻しました。",
     "ok",
   );
 });

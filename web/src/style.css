@@ -537,12 +537,68 @@ h2 {
   box-shadow: 0 1px 4px rgba(32, 36, 46, 0.1);
 }
 
+.color-slots {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.color-slot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 4px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.color-slot:hover {
+  border-color: var(--accent);
+}
+
+.color-slot.active {
+  border-color: var(--accent);
+  background: var(--panel-muted);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.color-slot-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 0, 0, 0.18);
+  flex-shrink: 0;
+}
+
 .color-picker-row {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 8px;
+  margin-top: 10px;
+}
+
+.color-actions {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
   margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.color-actions .btn {
+  width: 100%;
+  justify-content: center;
+  white-space: nowrap;
 }
 
 .field-inline {
@@ -552,6 +608,7 @@ h2 {
   font-size: 12.5px;
   color: var(--ink);
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .field-inline input[type="color"] {

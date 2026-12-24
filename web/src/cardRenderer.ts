@@ -7,7 +7,7 @@ import type {
   RadarMetrics,
 } from "./types";
 
-export const OTOINICA_VERSION = "v1.0.1";
+export const OTOINICA_VERSION = "v1.1.0";
 
 export interface StandeeMeta {
   width: number;

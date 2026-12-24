@@ -4,6 +4,7 @@ pub mod dsp;
 pub mod frq;
 pub mod metrics;
 pub mod model;
+pub mod palette;
 pub mod parser;
 pub mod pitch;
 pub mod wav;

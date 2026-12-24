@@ -70,3 +70,11 @@ pub fn analyze_voice_pack_bin(meta_json: &str, flat_bytes: &[u8]) -> Result<Stri
     );
     serialize_output(&output)
 }
+
+/// RGBA ピクセル配列から Oklab + エッジ抑制 + 重み付き k-means++ + Medoid 代表色 + MMR 3色選出で
+/// テーマカラーJSON（{ primary, secondary, tertiary }）を返す。
+#[wasm_bindgen]
+pub fn extract_theme_palette(width: u32, height: u32, rgba: &[u8]) -> Result<String, JsValue> {
+    let palette = analyzer_core::palette::extract_theme_palette(width as usize, height as usize, rgba);
+    serde_json::to_string(&palette).map_err(|e| to_js_err("パレットJSONの生成に失敗しました", e))
+}
