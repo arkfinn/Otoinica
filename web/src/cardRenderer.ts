@@ -241,12 +241,8 @@ export function renderCardSvg(opts: CardRenderOptions): string {
   const guidePad = isMonoPitch ? 5 : 3;
   const guideMin = isMonoPitch ? rangeCenter - guidePad : rangeMin - guidePad;
   const guideMax = isMonoPitch ? rangeCenter + guidePad : rangeMax + guidePad;
-  const rangeLabel = isMonoPitch
-    ? `${midiToNoteName(rangeCenter)}`
-    : `${midiToNoteName(guideMin)} – ${midiToNoteName(guideMax)}`;
-  const rangeSubLabel = isMonoPitch
-    ? `単音 · 目安 ${midiToNoteName(guideMin)}–${midiToNoteName(guideMax)}`
-    : "RANGE · 実用目安";
+  const rangeLabel = `${midiToNoteName(guideMin)} – ${midiToNoteName(guideMax)}`;
+  const rangeSubLabel = isMonoPitch ? "RANGE · 単音階目安" : "RANGE · 実用目安";
 
   // 画像サイズとアスペクト比から「ミニアイコン（ヘッダー左）」か「ポートレート枠（大きく表示）」かを自動判定
   // OpenUtau の正方形・やや横長の高解像度サムネイルもポートレート枠へ昇格させる
@@ -492,8 +488,6 @@ export function renderCardSvg(opts: CardRenderOptions): string {
   const rngY = 532;
   const rngMinMidi = 36;
   const rngMaxMidi = guideMax > 84 ? 96 : 84;
-  const rngMinLabel = midiToNoteName(rngMinMidi);
-  const rngMaxLabel = midiToNoteName(rngMaxMidi);
   const toRngX = (m: number) =>
     barX + ((clamp(m, rngMinMidi, rngMaxMidi) - rngMinMidi) / (rngMaxMidi - rngMinMidi)) * barW;
   const rngStartX = toRngX(rangeMin);
@@ -598,7 +592,7 @@ export function renderCardSvg(opts: CardRenderOptions): string {
     ${bipolarSvgs}
 
     <rect x="${barX}" y="${rngY - 28}" width="4" height="16" rx="2" fill="${palette.secondaryAccentColor}" />
-    <text x="${barX + 12}" y="${rngY - 14}" fill="${palette.inkColor}" font-size="17" font-weight="700">音域レンジ（${rngMinLabel} – ${rngMaxLabel}） <tspan font-size="12.5" font-weight="600" fill="${palette.mutedInkColor}">破線: 実用目安 (±${guidePad}半音)</tspan></text>
+    <text x="${barX + 12}" y="${rngY - 14}" fill="${palette.inkColor}" font-size="17" font-weight="700">音域レンジ <tspan font-size="12.5" font-weight="600" fill="${palette.mutedInkColor}">破線: 実用目安 (±${guidePad}半音)</tspan></text>
     <rect x="${barX}" y="${rngY}" width="${barW}" height="18" rx="9" fill="${palette.bgColor}" stroke="${palette.borderColor}" stroke-width="1" />
     ${guideSvg}
     ${coreBarSvg}
