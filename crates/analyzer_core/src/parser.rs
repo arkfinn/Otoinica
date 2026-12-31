@@ -44,7 +44,8 @@ pub struct OtoEntry {
 }
 
 pub fn normalize_rel_path(path: &str) -> String {
-    if !path.contains('\\')
+    if path != "."
+        && !path.contains('\\')
         && !path.contains("//")
         && !path.starts_with('/')
         && !path.ends_with('/')
