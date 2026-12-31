@@ -393,7 +393,7 @@ fn collect_emotion_buckets(
             if let Some((shs_midi, shs_ratio)) = shs_est {
                 if (40.0..=90.0).contains(&shs_midi) {
                     if shs_ratio >= 2.2 {
-                        // 通常歌唱・芯のあるささやき（ユフ等）は高信頼な実測として採用
+                        // 通常歌唱・芯のあるささやき等は高信頼な実測として採用
                         measured_midis_by_emo
                             .entry(emo.clone())
                             .or_default()

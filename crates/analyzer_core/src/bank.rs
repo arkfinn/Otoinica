@@ -279,7 +279,7 @@ fn is_breath_file_stem(stem: &str) -> bool {
     if s.contains('吸') && (s.contains('吐') || s.contains('息')) {
         return true;
     }
-    // 「P-03/息.wav」「aR息.wav」「息2.wav」などの単体/末尾ブレス表記
+    // 「Folder/息.wav」「aR息.wav」「息2.wav」などの単体/末尾ブレス表記
     if s.ends_with('息') {
         return true;
     }
@@ -349,7 +349,7 @@ mod tests {
             subbank_labels: &[],
             subbank_rules: &[],
             prefix_rules: &rules,
-            root_folder_name: Some("りょくもSplash ver1.0"),
+            root_folder_name: Some("DemoSinger ver1.0"),
         };
 
         assert_eq!(infer_emotion_name("↓/あ↓.wav", &ctx), "通常");
@@ -361,7 +361,7 @@ mod tests {
     #[test]
     fn subbank_rules_map_colors_without_single_char_explosion() {
         let yaml = r#"
-name: セツ・ソラ
+name: DemoSinger
 subbanks:
 - color: ""
   prefix: ""
@@ -393,7 +393,7 @@ subbanks:
             subbank_labels: &meta.subbank_labels,
             subbank_rules: &meta.subbank_rules,
             prefix_rules: &[],
-            root_folder_name: Some("Konpekinosora"),
+            root_folder_name: Some("DemoSinger"),
         };
 
         // 通常音階は「通常」に統合
@@ -411,25 +411,25 @@ subbanks:
 
     #[test]
     fn breath_phoneme_and_inhale_paths_are_excluded() {
-        // フォルダ規則（各実在ベンチ音源より）
-        assert!(is_breath_wav_path("スザク-童歌-/息音素/oto.ini"));
-        assert!(is_breath_wav_path("スザク-童歌-/息音素/あRいRうRえRおRんR.wav"));
-        assert!(is_breath_wav_path("Mici4_VCV_Ver1.1/語尾音・息継ぎ音素/_あ吸あ吐.wav"));
-        assert!(is_breath_wav_path("飯田ハルト/特殊音素/brスッ.wav"));
+        // フォルダ規則
+        assert!(is_breath_wav_path("Singer/息音素/oto.ini"));
+        assert!(is_breath_wav_path("Singer/息音素/あRいRうRえRおRんR.wav"));
+        assert!(is_breath_wav_path("SingerVCV/語尾音・息継ぎ音素/_あ吸あ吐.wav"));
+        assert!(is_breath_wav_path("Singer/特殊音素/brスッ.wav"));
         assert!(is_breath_wav_path("Singer/息/a.wav"));
         assert!(is_breath_wav_path("Singer/br/a.wav"));
-        assert!(is_breath_wav_path("音花桐花ver4.00/無声音/sh.wav"));
-        // ファイル名規則（各実在ベンチ音源より）
-        assert!(is_breath_wav_path("スザク-童歌-/息音素/吸い息.wav"));
-        assert!(is_breath_wav_path("P-03/息.wav"));
+        assert!(is_breath_wav_path("Singer/無声音/sh.wav"));
+        // ファイル名規則
+        assert!(is_breath_wav_path("Singer/息音素/吸い息.wav"));
+        assert!(is_breath_wav_path("BankA/息.wav"));
         assert!(is_breath_wav_path("Singer/息2.wav"));
         assert!(is_breath_wav_path("Singer/吐き息.wav"));
-        assert!(is_breath_wav_path("飯田ハルト/aR息.wav"));
-        assert!(is_breath_wav_path("飯田ハルト/brスゥゥー.wav"));
-        assert!(is_breath_wav_path("ふっきんちゃん/追加/br (2).wav"));
-        assert!(is_breath_wav_path("榊っぽいぞ/A3/あ吸あ吐い吸い吐.wav"));
-        assert!(is_breath_wav_path("Mici4/_あ＼か息捨.wav"));
-        assert!(is_breath_wav_path("Mici4/_あ息吸.wav"));
+        assert!(is_breath_wav_path("Singer/aR息.wav"));
+        assert!(is_breath_wav_path("Singer/brスゥゥー.wav"));
+        assert!(is_breath_wav_path("Singer/追加/br (2).wav"));
+        assert!(is_breath_wav_path("Singer/A3/あ吸あ吐い吸い吐.wav"));
+        assert!(is_breath_wav_path("SingerVCV/_あ＼か息捨.wav"));
+        assert!(is_breath_wav_path("SingerVCV/_あ息吸.wav"));
         // 誤除外ガード（歌唱表情フォルダ名・英単語）
         assert!(!is_breath_wav_path("Singer/吐息/あ.wav"));
         assert!(!is_breath_wav_path("Singer/息遣い/あ.wav"));
