@@ -1,4 +1,35 @@
+import initWasm, { extract_theme_palette } from "../pkg/analyzer_wasm";
 import type { CardTheme, ExtractedPalette, GroupCode } from "./types";
+
+declare global {
+  // スタンドアロン単一HTMLビルド時にインライン注入されるWasmバイナリ
+  // eslint-disable-next-line no-var
+  var __OTOINICA_WASM_BASE64__: string | undefined;
+}
+
+let paletteWasmReadyPromise: Promise<void> | null = null;
+
+function decodeBase64ToBytes(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function ensurePaletteWasm(): Promise<void> {
+  if (!paletteWasmReadyPromise) {
+    const inlineBase64 = globalThis.__OTOINICA_WASM_BASE64__;
+    if (inlineBase64 && inlineBase64.length > 0) {
+      const wasmBytes = decodeBase64ToBytes(inlineBase64);
+      paletteWasmReadyPromise = initWasm({ module_or_path: wasmBytes }).then(() => undefined);
+    } else {
+      paletteWasmReadyPromise = initWasm().then(() => undefined);
+    }
+  }
+  return paletteWasmReadyPromise;
+}
 
 interface RGB {
   r: number;
@@ -125,6 +156,7 @@ export interface ExtractedImageColors {
   primary: string;
   secondary: string;
   tertiary: string;
+  candidates?: string[];
 }
 
 function hueDistance(a: number, b: number): number {
@@ -132,7 +164,7 @@ function hueDistance(a: number, b: number): number {
   return diff > 180 ? 360 - diff : diff;
 }
 
-function deriveHarmoniousColors(primaryHex: string): ExtractedImageColors {
+export function deriveHarmoniousColors(primaryHex: string): ExtractedImageColors {
   const base = rgbToHsl(hexToRgb(primaryHex));
   const secondary = rgbToHex(
     hslToRgb({
@@ -463,4 +495,55 @@ export function extractColorsFromImage(
  */
 export function extractPrimaryColorFromImage(img: HTMLImageElement): string {
   return extractColorsFromImage(img).primary;
+}
+
+/**
+ * Rust/Wasm（Oklab + エッジ抑制 + 重み付き k-means++ + Medoid + MMR）で
+ * テーマカラー3色とUI選択用の候補パレット（最大8色）を抽出する。
+ * 万一 Wasm の読み込みに失敗した場合は JS 版フォールバックへ切り替える。
+ */
+export async function extractColorsFromImageAsync(
+  img: HTMLImageElement,
+): Promise<ExtractedImageColors> {
+  const MAX_DIM = 512;
+  const srcW = img.naturalWidth || img.width || 64;
+  const srcH = img.naturalHeight || img.height || 64;
+  const scale = Math.min(1, MAX_DIM / Math.max(srcW, srcH));
+  const drawW = Math.max(1, Math.round(srcW * scale));
+  const drawH = Math.max(1, Math.round(srcH * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = drawW;
+  canvas.height = drawH;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    return extractColorsFromImage(img);
+  }
+  ctx.clearRect(0, 0, drawW, drawH);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(img, 0, 0, drawW, drawH);
+  const { data } = ctx.getImageData(0, 0, drawW, drawH);
+
+  try {
+    await ensurePaletteWasm();
+    const rgba = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    const rawJson = extract_theme_palette(drawW, drawH, rgba);
+    const parsed = JSON.parse(rawJson) as ExtractedImageColors;
+    if (parsed && /^#[0-9a-fA-F]{6}$/.test(parsed.primary)) {
+      return {
+        primary: parsed.primary,
+        secondary: parsed.secondary,
+        tertiary: parsed.tertiary,
+        candidates: Array.isArray(parsed.candidates) && parsed.candidates.length > 0
+          ? parsed.candidates
+          : [parsed.primary, parsed.secondary, parsed.tertiary],
+      };
+    }
+  } catch (err) {
+    console.warn("Wasm palette extraction failed, falling back to JS:", err);
+  }
+  const fb = extractColorsFromImage(img);
+  return {
+    ...fb,
+    candidates: [fb.primary, fb.secondary, fb.tertiary],
+  };
 }

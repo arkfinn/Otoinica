@@ -12,7 +12,7 @@
 /Otoinica.html
 
 # Local benchmark scripts (contain local voicebank paths/names)
-/crates/analyzer_core/examples/bench_banks.rs
+/crates/analyzer_core/examples/
 
 # Private planning / internal notes (not for release)
 /private/

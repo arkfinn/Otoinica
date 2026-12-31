@@ -7,7 +7,7 @@ import type {
   RadarMetrics,
 } from "./types";
 
-export const OTOINICA_VERSION = "v1.0.1";
+export const OTOINICA_VERSION = "v1.1.0";
 
 export interface StandeeMeta {
   width: number;
@@ -154,6 +154,54 @@ function findOverallRange(emotions: EmotionSummary[]): {
   };
 }
 
+/**
+ * 収録音域と声質指標（安定・澄み・響き・収録中心）から、
+ * 実用目安レンジの上下拡張幅を非対称に推定する。
+ */
+export function estimateGuideRange(
+  rangeMin: number,
+  rangeMax: number,
+  bipolar: BipolarBars,
+  radar: RadarMetrics,
+): {
+  isMonoPitch: boolean;
+  rangeCenter: number;
+  padDown: number;
+  padUp: number;
+  guideMin: number;
+  guideMax: number;
+} {
+  const rangeSpan = Math.max(0, rangeMax - rangeMin);
+  const isMonoPitch = rangeSpan < 4;
+  const rangeCenter = (rangeMin + rangeMax) / 2;
+
+  const basePad = isMonoPitch ? 4 : 2;
+  const minPad = isMonoPitch ? 3 : 1;
+  const maxPad = isMonoPitch ? 9 : 6;
+
+  // 安定度（lowRangeFit）と澄み（highRangeFit）が高いほどピッチシフト時の破綻が少ない
+  const stability = (radar.lowRangeFit + radar.highRangeFit) / 2;
+  const stabBonus = (stability - 0.5) * 3.0;
+
+  // 響きが軽やか・低め収録ほど上方向へ、重め・高め収録ほど下方向へ余力を寄せる
+  const pitchBiasUp = clamp(bipolar.pitchBand, -0.5, 0.8) * 1.6;
+  const pitchBiasDown = clamp(-bipolar.pitchBand, -0.5, 0.8) * 1.2;
+  const lowRegisterBonus = rangeCenter < 58 ? 1.5 : rangeCenter < 62 ? 0.8 : 0;
+  const highRegisterBonus = rangeCenter > 72 ? 1.5 : rangeCenter > 68 ? 0.8 : 0;
+
+  const padUp = Math.round(clamp(basePad + stabBonus + pitchBiasUp + lowRegisterBonus, minPad, maxPad));
+  const padDown = Math.round(clamp(basePad + stabBonus + pitchBiasDown + highRegisterBonus, minPad, maxPad));
+
+  return {
+    isMonoPitch,
+    rangeCenter,
+    padDown,
+    padUp,
+    guideMin: (isMonoPitch ? rangeCenter : rangeMin) - padDown,
+    guideMax: (isMonoPitch ? rangeCenter : rangeMax) + padUp,
+  };
+}
+
 function getEmotionColor(idx: number, isActive: boolean, accentColor: string): string {
   if (isActive) return accentColor;
   const candidate = OVERLAY_COLORS[idx % OVERLAY_COLORS.length];
@@ -235,18 +283,15 @@ export function renderCardSvg(opts: CardRenderOptions): string {
   const activeEmo = output.emotions.find((e) => e.name === selectedEmotionName);
   const rangeMin = activeEmo ? activeEmo.minMidi : overallRange.minMidi;
   const rangeMax = activeEmo ? activeEmo.maxMidi : overallRange.maxMidi;
-  const rangeSpan = Math.max(0, rangeMax - rangeMin);
-  const isMonoPitch = rangeSpan < 4;
-  const rangeCenter = (rangeMin + rangeMax) / 2;
-  const guidePad = isMonoPitch ? 5 : 3;
-  const guideMin = isMonoPitch ? rangeCenter - guidePad : rangeMin - guidePad;
-  const guideMax = isMonoPitch ? rangeCenter + guidePad : rangeMax + guidePad;
-  const rangeLabel = isMonoPitch
-    ? `${midiToNoteName(rangeCenter)}`
-    : `${midiToNoteName(guideMin)} – ${midiToNoteName(guideMax)}`;
-  const rangeSubLabel = isMonoPitch
-    ? `単音 · 目安 ${midiToNoteName(guideMin)}–${midiToNoteName(guideMax)}`
-    : "RANGE · 実用目安";
+  const { isMonoPitch, rangeCenter, padDown, padUp, guideMin, guideMax } = estimateGuideRange(
+    rangeMin,
+    rangeMax,
+    displayBipolar,
+    displayRadar,
+  );
+  const guidePadText = padDown === padUp ? `±${padUp}半音` : `-${padDown}/+${padUp}半音`;
+  const rangeLabel = `${midiToNoteName(guideMin)} – ${midiToNoteName(guideMax)}`;
+  const rangeSubLabel = isMonoPitch ? "RANGE · 単音階目安" : "RANGE · 実用目安";
 
   // 画像サイズとアスペクト比から「ミニアイコン（ヘッダー左）」か「ポートレート枠（大きく表示）」かを自動判定
   // OpenUtau の正方形・やや横長の高解像度サムネイルもポートレート枠へ昇格させる
@@ -287,9 +332,10 @@ export function renderCardSvg(opts: CardRenderOptions): string {
     : "";
 
   // 左カラムのレーダー座標（立ち絵がある場合は左に寄せて立ち絵枠を最大化する）
+  // 凡例領域を広く確保できるよう、やや上寄りに配置する
   const rCx = isPortrait ? 196 : 308;
-  const rCy = isPortrait ? 344 : 352;
-  const rMax = isPortrait ? 100 : 134;
+  const rCy = isPortrait ? 324 : 336;
+  const rMax = isPortrait ? 98 : 130;
   const radarLabels = ["ハリ", "澄み", "鋭さ", "安定", "個性"];
   const gridLevels = [0.25, 0.5, 0.75, 1.0];
 
@@ -361,30 +407,71 @@ export function renderCardSvg(opts: CardRenderOptions): string {
   const activeStrokeDash = !activeEmo && multiEmotions && showOverlay ? `stroke-dasharray="6 3"` : "";
   const activeFillOpacity = !activeEmo && multiEmotions && showOverlay ? 0.16 : 0.28;
 
-  // 凡例描画（最大2行に折り返し）
-  const legendStartX = isPortrait ? 56 : 68;
-  const legendMaxX = isPortrait ? 342 : 560;
+  // 凡例描画（全角/半角幅を正確に見積もり、やや上寄りの広い領域へ最大10〜12件折り返し表示）
+  const legendStartX = isPortrait ? 52 : 68;
+  const legendMaxX = isPortrait ? 344 : 566;
+  const legendRowHeight = 20;
+  const maxLegendRows = isPortrait ? 4 : 3;
+  const maxLegendItems = isPortrait ? 10 : 12;
+  const estimateLegendItemWidth = (label: string): number => {
+    let textW = 0;
+    for (const ch of Array.from(label)) {
+      textW += ch.charCodeAt(0) > 0x7f ? 13.0 : 7.8;
+    }
+    return Math.ceil(22 + textW);
+  };
   let legX = legendStartX;
-  let legY = isPortrait ? 518 : 534;
-  const legendSvgs = legendItems
-    .slice(0, 6)
-    .map((item) => {
-      const approxW = 24 + item.label.length * 12;
-      if (legX + approxW > legendMaxX && legX > legendStartX) {
-        legX = legendStartX;
-        legY += 22;
+  let legY = isPortrait ? 474 : 504;
+  let legRow = 0;
+  const legendPlaced: string[] = [];
+  const candidates = legendItems.slice(0, maxLegendItems);
+  for (let i = 0; i < candidates.length; i++) {
+    const item = candidates[i];
+    const approxW = estimateLegendItemWidth(item.label);
+    if (legX + approxW > legendMaxX && legX > legendStartX) {
+      legRow += 1;
+      if (legRow >= maxLegendRows) {
+        break;
       }
-      const x = legX;
-      const y = legY;
-      legX += approxW;
-      return `
+      legX = legendStartX;
+      legY += legendRowHeight;
+    }
+    if (legX + approxW > legendMaxX && legX === legendStartX) {
+      // 1件だけで幅を超える場合は無理にはみ出させず短縮
+      const shortLabel = truncateLabel(item.label, isPortrait ? 10 : 16);
+      legendPlaced.push(`
         <g>
-          <circle cx="${x + 5}" cy="${y - 4}" r="4.5" fill="${item.color}" />
-          <text x="${x + 14}" y="${y}" fill="${item.bold ? palette.inkColor : palette.mutedInkColor}" font-size="13" font-weight="${item.bold ? 700 : 600}">${escapeXml(item.label)}</text>
+          <circle cx="${legX + 5}" cy="${legY - 4}" r="4.2" fill="${item.color}" />
+          <text x="${legX + 13}" y="${legY}" fill="${item.bold ? palette.inkColor : palette.mutedInkColor}" font-size="12.5" font-weight="${item.bold ? 700 : 600}">${escapeXml(shortLabel)}</text>
         </g>
-      `;
-    })
-    .join("");
+      `);
+      legRow += 1;
+      if (legRow >= maxLegendRows) {
+        break;
+      }
+      legX = legendStartX;
+      legY += legendRowHeight;
+      continue;
+    }
+    legendPlaced.push(`
+      <g>
+        <circle cx="${legX + 5}" cy="${legY - 4}" r="4.2" fill="${item.color}" />
+        <text x="${legX + 13}" y="${legY}" fill="${item.bold ? palette.inkColor : palette.mutedInkColor}" font-size="12.5" font-weight="${item.bold ? 700 : 600}">${escapeXml(item.label)}</text>
+      </g>
+    `);
+    legX += approxW;
+  }
+  const hiddenCount = legendItems.length - legendPlaced.length;
+  if (hiddenCount > 0 && legRow < maxLegendRows) {
+    const moreText = `+${hiddenCount}`;
+    const moreW = estimateLegendItemWidth(moreText) - 8;
+    if (legX + moreW <= legendMaxX) {
+      legendPlaced.push(
+        `<text x="${legX + 2}" y="${legY}" fill="${palette.mutedInkColor}" font-size="12" font-weight="600">${moreText}</text>`,
+      );
+    }
+  }
+  const legendSvgs = legendPlaced.join("");
 
   // ポートレート枠（余白なしで大きく表示。ズームと上下位置で顔〜上半身を主役に切り抜ける）
   const portraitSvg = isPortrait
@@ -492,8 +579,6 @@ export function renderCardSvg(opts: CardRenderOptions): string {
   const rngY = 532;
   const rngMinMidi = 36;
   const rngMaxMidi = guideMax > 84 ? 96 : 84;
-  const rngMinLabel = midiToNoteName(rngMinMidi);
-  const rngMaxLabel = midiToNoteName(rngMaxMidi);
   const toRngX = (m: number) =>
     barX + ((clamp(m, rngMinMidi, rngMaxMidi) - rngMinMidi) / (rngMaxMidi - rngMinMidi)) * barW;
   const rngStartX = toRngX(rangeMin);
@@ -598,7 +683,7 @@ export function renderCardSvg(opts: CardRenderOptions): string {
     ${bipolarSvgs}
 
     <rect x="${barX}" y="${rngY - 28}" width="4" height="16" rx="2" fill="${palette.secondaryAccentColor}" />
-    <text x="${barX + 12}" y="${rngY - 14}" fill="${palette.inkColor}" font-size="17" font-weight="700">音域レンジ（${rngMinLabel} – ${rngMaxLabel}） <tspan font-size="12.5" font-weight="600" fill="${palette.mutedInkColor}">破線: 実用目安 (±${guidePad}半音)</tspan></text>
+    <text x="${barX + 12}" y="${rngY - 14}" fill="${palette.inkColor}" font-size="17" font-weight="700">音域レンジ <tspan font-size="12.5" font-weight="600" fill="${palette.mutedInkColor}">破線: 実用目安 (${guidePadText})</tspan></text>
     <rect x="${barX}" y="${rngY}" width="${barW}" height="18" rx="9" fill="${palette.bgColor}" stroke="${palette.borderColor}" stroke-width="1" />
     ${guideSvg}
     ${coreBarSvg}

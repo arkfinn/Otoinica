@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 pub use crate::wav::decode_wav_mono;
 
 const N_FFT: usize = 2048;
+const N_FFT_SHS: usize = 4096;
 
 fn hann_window_2048() -> &'static [f64; N_FFT] {
     static HANN: OnceLock<[f64; N_FFT]> = OnceLock::new();
@@ -15,6 +16,135 @@ fn hann_window_2048() -> &'static [f64; N_FFT] {
         }
         w
     })
+}
+
+fn hann_window_4096() -> &'static [f64; N_FFT_SHS] {
+    static HANN: OnceLock<[f64; N_FFT_SHS]> = OnceLock::new();
+    HANN.get_or_init(|| {
+        let mut w = [0.0_f64; N_FFT_SHS];
+        let denom = (N_FFT_SHS - 1) as f64;
+        for (i, slot) in w.iter_mut().enumerate() {
+            *slot = 0.5 * (1.0 - (2.0 * PI * i as f64 / denom).cos());
+        }
+        w
+    })
+}
+
+fn interp_mag_peak(mag: &[f64], bin_hz: f64, hz: f64) -> f64 {
+    let pos = hz / bin_hz;
+    if pos < 0.0 || pos >= (mag.len() - 1) as f64 {
+        return 0.0;
+    }
+    let idx = pos.floor() as usize;
+    let frac = pos - idx as f64;
+    let m0 = mag[idx];
+    let m1 = mag[idx + 1];
+    let m_prev = if idx > 0 { mag[idx - 1] } else { m0 };
+    let base = m0 * (1.0 - frac) + m1 * frac;
+    base.max(m_prev * 0.7).max(m0 * 0.85).max(m1 * 0.85)
+}
+
+/// 周波数領域 SHS (Subharmonic Summation) によるピッチ推定。
+/// サブハーモニクスや歪み倍音で時間領域の自己相関 / .frq が破綻しやすい
+/// デスボ・スクリーム・ささやき声でも比較的安定した MIDI 候補とピーク顕著度比を返す。
+///
+/// 戻り値: `Some((median_midi, median_shs_ratio))`
+/// - `median_shs_ratio`: 通常歌唱は概ね 4〜13、有声ささやきは 3 前後、歪み/デスボ系は 1.4〜1.6 付近。
+pub fn estimate_f0_shs(samples: &[f64], sample_rate: f64) -> Option<(f64, f64)> {
+    if samples.len() < N_FFT_SHS || sample_rate <= 0.0 {
+        return None;
+    }
+    let hann = hann_window_4096();
+    let max_pos = samples.len() - N_FFT_SHS;
+    let n_slots = 12usize;
+    let mut rms_max = 0.0_f64;
+    let mut candidates = Vec::with_capacity(n_slots);
+    for s in 0..n_slots {
+        let pos = if n_slots > 1 {
+            max_pos * s / (n_slots - 1)
+        } else {
+            0
+        };
+        let slice = &samples[pos..pos + N_FFT_SHS];
+        let rms = (slice.iter().map(|x| x * x).sum::<f64>() / N_FFT_SHS as f64).sqrt();
+        rms_max = rms_max.max(rms);
+        candidates.push((pos, rms));
+    }
+    if rms_max < 1e-4 {
+        return None;
+    }
+
+    let bin_hz = sample_rate / N_FFT_SHS as f64;
+    let half = N_FFT_SHS / 2;
+
+    // MIDI 40 (E2≈82.4Hz) 〜 79 (G5≈784Hz) を 0.5 半音刻みで走査
+    const CAND_COUNT: usize = 79;
+    let mut cand_f0 = [0.0_f64; CAND_COUNT];
+    for (idx, slot) in cand_f0.iter_mut().enumerate() {
+        let cm = 40.0 + idx as f64 * 0.5;
+        *slot = 440.0 * 2.0_f64.powf((cm - 69.0) / 12.0);
+    }
+
+    let mut frame_midis = Vec::with_capacity(n_slots);
+    let mut frame_ratios = Vec::with_capacity(n_slots);
+    let mut re = vec![0.0_f64; N_FFT_SHS];
+    let mut im = vec![0.0_f64; N_FFT_SHS];
+    let mut mag = vec![0.0_f64; half];
+    let mut scores = [0.0_f64; CAND_COUNT];
+
+    for (pos, rms) in candidates {
+        if rms < rms_max * 0.35 {
+            continue;
+        }
+        for i in 0..N_FFT_SHS {
+            re[i] = samples[pos + i] * hann[i];
+            im[i] = 0.0;
+        }
+        fft_in_place(&mut re, &mut im);
+        let mut mag_max = 1e-9_f64;
+        for k in 0..half {
+            let v = (re[k] * re[k] + im[k] * im[k]).sqrt();
+            mag[k] = v;
+            if v > mag_max {
+                mag_max = v;
+            }
+        }
+        // 正規化＋対数圧縮で単一突出フォルマントを抑える
+        for v in &mut mag {
+            *v = (1.0 + (*v / mag_max) * 20.0).ln();
+        }
+
+        let mut best_score = -1.0_f64;
+        let mut best_midi = 0.0_f64;
+        for (idx, &f0) in cand_f0.iter().enumerate() {
+            let mut sum = 0.0_f64;
+            let mut w = 1.0_f64;
+            for h in 1..=8 {
+                let hf = f0 * h as f64;
+                if hf >= sample_rate * 0.45 {
+                    break;
+                }
+                sum += w * interp_mag_peak(&mag, bin_hz, hf);
+                w *= 0.84;
+            }
+            scores[idx] = sum;
+            if sum > best_score {
+                best_score = sum;
+                best_midi = 40.0 + idx as f64 * 0.5;
+            }
+        }
+        let mut s_copy = scores;
+        let med_score = crate::pitch::median(&mut s_copy).max(1e-9);
+        frame_midis.push(best_midi);
+        frame_ratios.push(best_score / med_score);
+    }
+    if frame_midis.is_empty() {
+        return None;
+    }
+    Some((
+        crate::pitch::median(&mut frame_midis),
+        crate::pitch::median(&mut frame_ratios),
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -296,7 +426,8 @@ fn compute_average_spectrum(
             if corr_estimates.len() < 12 {
                 let (est, corr) = estimate_f0_autocorr(slice, sample_rate);
                 corr_estimates.push(corr);
-                if frq_f0_hint.is_none() && est > 65.0 && est < 1200.0 {
+                // 低相関フレーム（囁き・息ノイズ等）の偽ピッチ混入を防ぐ
+                if frq_f0_hint.is_none() && corr >= 0.45 && est > 65.0 && est < 1200.0 {
                     f0_estimates.push(est);
                 }
             }
@@ -586,4 +717,34 @@ pub fn extract_audio_features(
         high_harmonic_ratio: bands.high_harmonic_ratio,
         body_ratio_db,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synth_harmonic(freq_hz: f64, sr: f64, len: usize) -> Vec<f64> {
+        (0..len)
+            .map(|i| {
+                let t = i as f64 / sr;
+                0.5 * (2.0 * PI * freq_hz * t).sin()
+                    + 0.3 * (2.0 * PI * freq_hz * 2.0 * t).sin()
+                    + 0.2 * (2.0 * PI * freq_hz * 3.0 * t).sin()
+                    + 0.1 * (2.0 * PI * freq_hz * 4.0 * t).sin()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shs_recovers_harmonic_pitch_with_high_ratio() {
+        let a3 = synth_harmonic(220.0, 44100.0, 8192);
+        let (midi, ratio) = estimate_f0_shs(&a3, 44100.0).expect("shs should succeed");
+        assert!((midi - 57.0).abs() <= 1.0, "expected A3 (57), got {midi}");
+        assert!(ratio >= 2.2, "expected high harmonic ratio, got {ratio}");
+
+        let a4 = synth_harmonic(440.0, 44100.0, 8192);
+        let (midi4, ratio4) = estimate_f0_shs(&a4, 44100.0).expect("shs should succeed");
+        assert!((midi4 - 69.0).abs() <= 1.0, "expected A4 (69), got {midi4}");
+        assert!(ratio4 >= 2.2, "expected high harmonic ratio, got {ratio4}");
+    }
 }
